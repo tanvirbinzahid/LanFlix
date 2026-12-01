@@ -999,6 +999,50 @@ def main() -> int:
         ))(find_page("linksPage")),
         grab(win, "page2-links-sources"), done(),
     )))
+    # "+ Add server" (FTP): the dialog validates, the backend answers off the
+    # UI thread (selftest fixture: nothing is created), and a success hands
+    # the new remote straight to the add-link dialog.
+    seq.append(stage(lambda done: (
+        with_links_page(lambda p: p.openAddServer("ftp")),
+        QTimer.singleShot(300, lambda: (
+            (lambda panel: (
+                check(panel is not None and bool(panel.property("visible")),
+                      "Add-server dialog opens"),
+                check(panel is not None and str(panel.property("dlgKind")) == "ftp",
+                      "Add-server dialog opens in FTP mode"),
+                check(panel is not None and not bool(panel.property("dlgCanSubmit")),
+                      "empty Add-server form cannot be submitted"),
+            ))(find_item("addServerPanel")),
+            done()),
+        ),
+    )))
+    seq.append(stage(lambda done: (
+        with_links_page(lambda p: p.addServerFill(
+            {"kind": "ftp", "name": "bad name", "address": "10.16.100.244"})),
+        QTimer.singleShot(150, lambda: (
+            check(not bool(find_item("addServerPanel").property("dlgCanSubmit")),
+                  "Add-server rejects a name with a space"),
+            with_links_page(lambda p: p.addServerFill({
+                "kind": "ftp", "name": "CircleFtp",
+                "address": "ftp://10.16.100.244/Movies"})),
+            QTimer.singleShot(150, lambda: (
+                check(bool(find_item("addServerPanel").property("dlgCanSubmit")),
+                      "valid anonymous FTP form can be submitted"),
+                grab(win, "page2-addserver"),
+                with_links_page(lambda p: p.addServerSubmit()),
+                QTimer.singleShot(900, lambda: (
+                    (lambda panel: (
+                        check(panel is not None and bool(panel.property("visible")),
+                              "a new server opens the add-link dialog"),
+                        check(panel is not None
+                              and str(panel.property("dlgRemote")) == "CircleFtp:/Movies",
+                              "add-link dialog prefilled with the new FTP remote + folder"),
+                    ))(find_item("mountLinkPanel")),
+                    with_links_page(lambda p: p.closeMlDialog()),
+                    QTimer.singleShot(200, done))),
+            )),
+        )),
+    )))
     # "Use in Link" prefill: opens the add-link dialog with just the remote.
     seq.append(stage(lambda done: (
         with_links_page(lambda p: p.openMlDialogFor("DhakaFlixAll:")),

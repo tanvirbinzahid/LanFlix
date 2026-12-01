@@ -1360,6 +1360,7 @@ class QmlBackend(QObject):
             "remote": lambda: self.checkRemote(arg),
             "remotes": lambda: self.rcloneRemotes(),
             "sources": lambda: self.remoteSources(),
+            "addServer": lambda: self._add_server(arg),
         }
         fn = fns.get(str(kind))
         if fn is None:
@@ -1373,6 +1374,21 @@ class QmlBackend(QObject):
             if not self._stop.is_set():
                 self.asyncResult.emit(str(kind), str(token), data)
         threading.Thread(target=run, name=f"async-{kind}", daemon=True).start()
+
+    def _add_server(self, spec_json: str) -> str:
+        """Create an rclone remote for an HTTP or FTP server (worker thread,
+        via requestAsync "addServer"). The password never reaches a log."""
+        from . import remotes
+        try:
+            spec = json.loads(spec_json or "{}")
+        except ValueError:
+            spec = None
+        if not isinstance(spec, dict):
+            return json.dumps({"ok": False, "msg": "Malformed request"})
+        r = remotes.add_server(spec)
+        if r.get("ok"):
+            self.log_event(f"Server added: {r.get('name')} ({spec.get('kind')})")
+        return json.dumps(r)
 
     @Slot(result=str)
     def rcloneRemotes(self) -> str:

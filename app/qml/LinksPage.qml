@@ -486,15 +486,24 @@ Page {
                 anchors.right: parent.right
                 spacing: 8
 
-                Text {
+                RowLayout {
                     Layout.fillWidth: true
-                    text: "Every rclone remote configured on this machine "
-                          + "(read from rclone via listremotes/config — "
-                          + "credentials are never read or shown). Use "
-                          + "“Use in Link” to pair one with a local folder."
-                    color: T.fgDim
-                    font.pixelSize: T.fsCap
-                    wrapMode: Text.WordWrap
+                    spacing: 12
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Every rclone remote on this machine (credentials are "
+                              + "never shown). Add your ISP's HTTP or FTP server, then "
+                              + "“Use in Link” to pair it with a local folder."
+                        color: T.fgDim
+                        font.pixelSize: T.fsCap
+                        wrapMode: Text.WordWrap
+                    }
+                    GlowButton {
+                        objectName: "addServerButton"
+                        text: "+ Add server"
+                        kind: "accent"
+                        onClicked: addServerDlg.openFor("http")
+                    }
                 }
 
                 Repeater {
@@ -508,7 +517,7 @@ Page {
                         required property var modelData
                         readonly property string sName: String((modelData || {}).name || "")
                         readonly property string sType: String((modelData || {}).type || "")
-                        readonly property string sUrl: String((modelData || {}).url || "")
+                        readonly property string sUrl: String((modelData || {}).url || (modelData || {}).host || "")
                         readonly property bool mounted: root.sourceMounted(sName)
 
                         Layout.fillWidth: true
@@ -623,9 +632,8 @@ Page {
                     Layout.fillWidth: true
                     objectName: "noSources"
                     visible: root.sources.length === 0
-                    text: "No rclone remotes configured. Run `rclone config` "
-                          + "to add one — credentials stay in rclone.conf; "
-                          + "this app never reads them."
+                    text: "No servers yet. Press “+ Add server” to add your "
+                          + "ISP's HTTP or FTP server."
                     color: T.fgDim
                     font.pixelSize: T.fsCap
                     wrapMode: Text.WordWrap
@@ -1480,6 +1488,20 @@ Page {
                     }
                 }
             }
+        }
+    }
+
+    // Add an HTTP/FTP server as an rclone remote, then offer to link it.
+    function openAddServer(kind) { addServerDlg.openFor(kind) }
+    function addServerFill(o) { addServerDlg.fill(o) }          // test hooks
+    function addServerSubmit() { addServerDlg.submit() }
+    AddServerDialog {
+        id: addServerDlg
+        onServerAdded: function (remote) {
+            root.sourcesTok += 1
+            root.sourcesBase = root.sourcesJson
+            backend.requestAsync("sources", String(root.sourcesTok), "")
+            root.openMlDialogFor(remote)
         }
     }
 

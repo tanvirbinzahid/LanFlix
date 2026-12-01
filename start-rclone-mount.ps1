@@ -222,6 +222,7 @@ function Get-RemoteHosts {
         if (-not $node) { continue }
         $u = "$($node.url)"
         if ($u -match '^https?://([^/:\s]+)') { $hosts += $Matches[1] }
+        if ("$($node.type)" -eq 'ftp' -and "$($node.host)") { $hosts += "$($node.host)" }
         $up = "$($node.upstreams)"
         if ($up) {
             # "name: name: name:" or "key=name: key=name:"
@@ -239,7 +240,7 @@ function Get-RemoteHosts {
 function Test-Isp([string]$remote) {
     $targets = @(Get-RemoteHosts -names @($remote))
     if ($targets.Count -eq 0) {
-        Log "ISP gate: no http host found for ${remote} - not gating (local remote)"
+        Log "ISP gate: no http/ftp host found for ${remote} - not gating (local remote)"
         return $true
     }
     Log "ISP gate: probing $($targets.Count) host(s): $($targets -join ', ')"

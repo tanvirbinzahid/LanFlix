@@ -2,7 +2,8 @@
 
 # 🎬 LANflix
 
-**Turn LAN media servers into a self-healing Plex library on Windows.**
+**Turn your local ISP server into your own Plex media library.**<br>
+HTTP (h5ai) and FTP servers, mounted as one folder, kept healthy, served by Plex.
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
@@ -16,13 +17,15 @@
 
 ## What it does
 
-LANflix mounts HTTP/h5ai media servers on your local network (ISP "FTP" servers such
-as DhakaFlix) as **one local folder** with rclone, keeps **Plex Media Server** pointed at
-it, and watches the whole pipeline from a tray app.
+Many ISPs run free local media servers (the "FTP servers", e.g. DhakaFlix).
+LANflix mounts them as **one local folder** with rclone, points **Plex Media Server** at
+it, and keeps the whole pipeline running from a tray app, so you get Plex apps, posters,
+watch history and streaming to your TV and phone, from servers that are just file listings.
 
 | | |
 |---|---|
-| 🔗 **Mount links** | Combine several servers into one folder; switch or add sources from the UI |
+| 🌐 **HTTP & FTP servers** | Add an h5ai/HTTP index or an FTP server (anonymous, login, FTPS) from the UI; tested before saving |
+| 🔗 **Mount links** | Mount one server, or an rclone union of several, as a folder; switch from the UI |
 | 🩺 **Health pipeline** | Remote → rclone → mount → Plex → streaming, with a plain-language verdict |
 | 🛠️ **Self-healing** | Remounts a dropped mount automatically; refuses to start Plex on a broken mount |
 | 🛡️ **Library safety** | Keeps Plex's *empty trash* off so an outage can never wipe library records |
@@ -32,7 +35,7 @@ it, and watches the whole pipeline from a tray app.
 
 <p align="center">
   <img src="docs/images/links.png" alt="Mount links page" width="49%">
-  <img src="docs/images/setup.png" alt="First-run wizard" width="49%">
+  <img src="docs/images/add-server.png" alt="Add an FTP or HTTP server" width="49%">
 </p>
 <sub>Screenshots are rendered by the test harness with demo data.</sub>
 
@@ -45,8 +48,8 @@ it, and watches the whole pipeline from a tray app.
 2. The first-run wizard finds your rclone remotes and Plex and picks a safe mount folder.
 3. Point your Plex libraries at that folder.
 
-You need [Plex Media Server](https://www.plex.tv/media-server-downloads/) and at least one
-rclone remote, e.g. `rclone config create MyServer http url=http://<server>/ vendor=h5ai`.
+You need [Plex Media Server](https://www.plex.tv/media-server-downloads/) and a reachable
+ISP server: add it on the **Links** page with **+ Add server** (HTTP or FTP).
 Uninstall from *Settings → Apps*; your `settings.json` and mount links are kept.
 
 ## Develop
@@ -68,7 +71,7 @@ launcher (real UI, never touches your mount or Plex) are ready to go.
 <summary><b>Project layout</b></summary>
 
 ```
-app/            Python backend (rclone, Plex API, health, settings) + Qt bridge
+app/            Python backend (rclone, Plex API, servers, health, settings) + Qt bridge
 app/qml/        the UI: one file per page, shared components
 tests/          pytest unit tests + offscreen GUI selftest (0 QML warnings gate)
 deploy.ps1      copy code to the live install (dry run by default, backs up)
