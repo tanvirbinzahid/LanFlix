@@ -46,6 +46,7 @@ Python 3.13 + PySide6 6.11.1 (bundled, not installed from PyPI).
 | step through the GUI harness with breakpoints | Run and Debug > **Selftest (offscreen, debuggable)** | |
 | lint | `Run Task > Lint (ruff)` | `.venv\Scripts\ruff check .` |
 | see what a deploy would change | `Run Task > Deploy: dry run` | `.\deploy.ps1` |
+| build the installer (needs [Inno Setup](https://jrsoftware.org/isdl.php)) | | `powershell -File tools\build-installer.ps1` → `build\installer\` |
 | ship to the live install | `Run Task > Deploy: apply + restart GUI` (runs all tests first) | `.\deploy.ps1 -Apply -Restart` |
 
 `deploy.ps1` copies only code (`app\`, `app\qml\`, launcher scripts), backs up

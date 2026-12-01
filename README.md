@@ -36,18 +36,18 @@ it, and watches the whole pipeline from a tray app.
 </p>
 <sub>Screenshots are rendered by the test harness with demo data.</sub>
 
-## Requirements
+## Install
 
-- Windows 10/11 · [rclone](https://rclone.org/downloads/) · [WinFsp](https://winfsp.dev/) (rclone mounts on Windows need it) · [Plex Media Server](https://www.plex.tv/media-server-downloads/)
-- At least one rclone remote, e.g. `rclone config create MyServer http url=http://<server>/ vendor=h5ai`
+1. Download **`LANflix-Setup-<version>.exe`** from **Releases** and run it. No admin rights needed.
+   - It installs to `%LOCALAPPDATA%\Programs\LANflix` with Python, Qt and rclone bundled.
+   - If [WinFsp](https://winfsp.dev/) (needed for rclone mounts) is missing, it offers to install it.
+   - Optional: start with Windows, desktop shortcut.
+2. The first-run wizard finds your rclone remotes and Plex and picks a safe mount folder.
+3. Point your Plex libraries at that folder.
 
-## Quick start
-
-1. Download the latest zip from **Releases**, unzip anywhere.
-2. Run **`LANflix.exe`**. The setup wizard finds rclone, your remotes and Plex.
-3. Point your Plex libraries at the mount folder (default `…\media-mount`).
-
-LANflix starts the mount, keeps it alive and lives in the system tray.
+You need [Plex Media Server](https://www.plex.tv/media-server-downloads/) and at least one
+rclone remote, e.g. `rclone config create MyServer http url=http://<server>/ vendor=h5ai`.
+Uninstall from *Settings → Apps*; your `settings.json` and mount links are kept.
 
 ## Develop
 
@@ -73,5 +73,6 @@ app/qml/        the UI: one file per page, shared components
 tests/          pytest unit tests + offscreen GUI selftest (0 QML warnings gate)
 deploy.ps1      copy code to the live install (dry run by default, backs up)
 build-release.ps1  build the distributable folder + zip
+tools/build-installer.ps1  build LANflix-Setup-<ver>.exe (Inno Setup)
 ```
 </details>
