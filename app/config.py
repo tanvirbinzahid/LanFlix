@@ -1,0 +1,286 @@
+"""Settings persistence.
+
+Single source of truth for both the GUI and start-rclone-mount.ps1 (which
+reads the same JSON).  Writes are atomic (tmp file + os.replace) and always
+go through save() — nothing else in the codebase touches settings.json.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent          # install folder (holds app/)
+
+# Self-tests redirect settings.json to a temp copy.  The redirect is honored
+# ONLY when a selftest flag is also set, so a stray PLEXCTRL_SETTINGS left in
+# the environment can never silently divert production reads/writes.
+_SANDBOX = bool(os.environ.get("PLEXCTRL_SELFTEST")
+                or os.environ.get("PLEXCTRL_NO_AUTOSTART"))
+SETTINGS_FILE = (
+    Path(os.environ["PLEXCTRL_SETTINGS"])
+    if _SANDBOX and os.environ.get("PLEXCTRL_SETTINGS")
+    else ROOT / "settings.json"
+)
+
+DEFAULTS: dict = {
+    # Polling / mount health
+    "poll_interval": 2.5,
+    "mount_ttl": 10,
+    "mount_retries": 3,          # now actually used by RcloneManager.start()
+    # rclone mount options (shared with start-rclone-mount.ps1)
+    "dir_cache_time": "72h",     # legacy default; only used when settings.json is lost
+    "vfs_cache_mode": "minimal",
+    "vfs_cache_max_size": "10G",
+    "vfs_cache_max_age": "24h",
+    "bwlimit": "off",
+    "buffer_size": "16M",
+    # How hard rclone retries a failed request before reporting an error to
+    # Plex. Higher = a blip is absorbed instead of surfacing as "file gone".
+    "low_level_retries": 10,
+    "retries": 5,
+    # Behavior
+    "close_to_tray": True,       # closing the window hides to tray instead of quitting
+    "notifications": True,       # toast alerts on mount flap / action results
+    "notify_mount": True,        # mount/rclone/cache events
+    "notify_plex": True,         # Plex up/down events
+    "auto_heal": True,           # auto-restart a crashed rclone mount (verified, rate-limited)
+    # Turn off Plex's "Empty trash automatically after every scan" whenever the
+    # app starts and sees it enabled. On a network mount a scan can read a
+    # folder whose listing errored as empty; with auto-empty-trash on, every
+    # phantom removal is committed permanently. Off costs nothing — a really
+    # deleted file sits in trash and returns if it reappears. Set False to
+    # leave the owner's Plex preferences alone.
+    "plex_trash_guard": True,
+    # Restart Plex when the process is alive but its local API has stopped
+    # answering (seen 2026-10-22: ~17 h wedged, process "Responding", HTTP
+    # refused, so the dashboard and every client reported Plex offline).
+    "plex_watchdog": True,
+    "first_run_done": False,     # welcome/setup screen shown until completeSetup() sets this
+    # Detection overrides. These three are READ at call time by
+    # rclone.detect_rclone() / plexm.detect_plex_exe() / plexm.plex_base_url()
+    # via load().get(...), but were previously absent from DEFAULTS — and save()
+    # drops any key not in DEFAULTS, so nothing could ever persist them. An
+    # empty string means "keep auto-detecting", which is the behaviour of every
+    # existing settings.json (they omit these keys entirely).
+    "rclone_exe": "",            # explicit path to rclone.exe ("" = auto-detect)
+    "plex_exe": "",              # explicit path to Plex Media Server.exe ("" = auto-detect)
+    "plex_base_url": "",         # Plex API base ("" = http://127.0.0.1:32400)
+    # Quick links on the Library page (user-managed shortcuts, edited in the GUI)
+    "links": [
+        {"name": "Plex Web", "url": "http://192.168.68.102:32400/web", "icon": "▶"},
+        {"name": "Media Folder", "url": "M:\\PLEX\\media-mount", "icon": "📁"},
+    ],
+}
+
+# Enumerated mount-option values — mirrors SettingsPage.qml's option lists.
+# save() rejects anything else, so a hand-edited or corrupt settings.json can
+# never smuggle extra rclone argv tokens through a saved value (the boot PS1
+# re-splits values onto a raw command line).
+_VALUE_ENUMS: dict[str, set[str]] = {
+    "dir_cache_time": {"1h", "6h", "12h", "24h", "48h", "72h", "168h"},
+    "vfs_cache_mode": {"off", "minimal", "writes", "full"},
+    "vfs_cache_max_size": {"1G", "5G", "10G", "25G", "50G", "100G"},
+    "vfs_cache_max_age": {"1h", "6h", "12h", "24h", "48h", "72h"},
+    "buffer_size": {"8M", "16M", "32M", "64M", "128M", "256M"},
+    "bwlimit": {"off", "1M", "5M", "10M", "25M", "50M", "100M"},
+}
+_RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive
+    "poll_interval": (0.5, 10),
+    "mount_ttl": (5, 60),
+    "mount_retries": (1, 10),
+    "low_level_retries": (1, 50),
+    "retries": (0, 25),
+}
+_BOOL_KEYS = ("close_to_tray", "notifications", "notify_mount",
+              "notify_plex", "auto_heal", "plex_trash_guard",
+              "plex_watchdog", "first_run_done")
+
+# Quick links: [{name, url, icon}] — urls may be http(s), a file:// url, a
+# drive path (M:\...) or a UNC path (\\server\share). Everything else is
+# rejected so a hand-edited settings.json can't smuggle exotic schemes.
+_MAX_LINKS = 24
+_LINK_URL_RE = re.compile(
+    r"^(https?://\S+|file:///\S+|[a-zA-Z]:[\\/].+|\\\\.+)$")
+
+
+def _valid_links(value) -> bool:
+    if not isinstance(value, list) or len(value) > _MAX_LINKS:
+        return False
+    for item in value:
+        if not isinstance(item, dict):
+            return False
+        name = str(item.get("name", "")).strip()
+        url = str(item.get("url", "")).strip()
+        icon = str(item.get("icon", "🔗")).strip()
+        if not 1 <= len(name) <= 60 or not 1 <= len(url) <= 500:
+            return False
+        if not _LINK_URL_RE.match(url):
+            return False
+        if len(icon) > 8:
+            return False
+    return True
+
+
+def _valid_value(key, value) -> bool:
+    if key == "links":
+        return _valid_links(value)
+    if key in _VALUE_ENUMS:
+        return str(value) in _VALUE_ENUMS[key]
+    if key in _RANGES:
+        lo, hi = _RANGES[key]
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return False
+        return lo <= num <= hi
+    if key in _BOOL_KEYS:
+        return isinstance(value, bool)
+    return True
+
+_lock = threading.RLock()    # reentrant: save() reads via load() while held
+_cache: dict | None = None
+
+
+# ── caching presets ──────────────────────────────────────────────────────
+# Every value comes from the SAME enumerations save() enforces, so applying a
+# preset can never produce a config the validator (or the boot PS1) would
+# reject.  bwlimit is deliberately NOT part of any preset — bandwidth caps are
+# an ISP-business decision, orthogonal to caching strategy.
+CACHE_PRESETS: dict[str, dict] = {
+    "low_storage": {
+        "label": "Low Storage",
+        "blurb": "Minimal local caching.",
+        "best_for": "Limited disk space · stable remote",
+        "values": {
+            "vfs_cache_mode": "minimal",
+            "vfs_cache_max_size": "1G",
+            "vfs_cache_max_age": "6h",
+            "dir_cache_time": "6h",
+            "buffer_size": "16M",
+        },
+    },
+    "balanced": {
+        "label": "Balanced",
+        "blurb": "Moderate caching — the default for most users.",
+        "best_for": "Everyday streaming · moderate disk use",
+        "values": {
+            "vfs_cache_mode": "minimal",
+            "vfs_cache_max_size": "10G",
+            "vfs_cache_max_age": "24h",
+            "dir_cache_time": "24h",
+            "buffer_size": "64M",
+        },
+    },
+    "streaming": {
+        "label": "Streaming Optimized",
+        "blurb": "Aggressive full-file caching.",
+        "best_for": "Large video files · seeking · unstable remote",
+        "values": {
+            "vfs_cache_mode": "full",
+            "vfs_cache_max_size": "50G",
+            "vfs_cache_max_age": "72h",
+            "dir_cache_time": "168h",
+            "buffer_size": "256M",
+        },
+    },
+}
+
+_PRESET_KEYS = ("vfs_cache_mode", "vfs_cache_max_size", "vfs_cache_max_age",
+                "dir_cache_time", "buffer_size")
+
+
+def preset_values(key: str) -> dict | None:
+    """The raw rclone values a preset maps onto (None if unknown key)."""
+    p = CACHE_PRESETS.get(key)
+    return dict(p["values"]) if p else None
+
+
+def match_preset(settings: dict | None = None) -> str | None:
+    """Return the preset key whose values exactly match *settings*, else None
+    (a customized config reports None — shown as 'Custom' in the UI)."""
+    s = settings if settings is not None else load()
+    for key, preset in CACHE_PRESETS.items():
+        if all(str(s.get(k)) == str(v) for k, v in preset["values"].items()):
+            return key
+    return None
+
+
+def parse_size(text: str) -> int | None:
+    """'5G'/'300M'/'750K' → bytes; None if unparseable (honest omission)."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMG]?)\s*", str(text or ""))
+    if not m:
+        return None
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[m.group(2).upper()]
+    try:
+        return int(float(m.group(1)) * mult)
+    except ValueError:
+        return None
+
+
+_last_read_ok = True
+
+
+def load(refresh: bool = False) -> dict:
+    """Return current settings (defaults merged with on-disk overrides)."""
+    global _cache
+    with _lock:
+        if _cache is not None and not refresh:
+            return dict(_cache)
+        data = dict(DEFAULTS)
+        ok = True
+        try:
+            if SETTINGS_FILE.exists():
+                disk = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
+                if isinstance(disk, dict):
+                    data.update(disk)
+        except (ValueError, OSError):   # JSONDecodeError/UnicodeDecodeError
+            ok = False  # fall back to defaults; never crash over settings
+        # Do NOT cache a failed read: a transient lock (AV scan) would pin the
+        # defaults for the whole session.
+        _cache = data if ok else None
+        global _last_read_ok
+        _last_read_ok = ok
+        return dict(data)
+
+
+def save(update: dict) -> dict:
+    """Merge *update* into settings and persist atomically. Returns new state.
+
+    Values are validated against the same option sets the UI offers; invalid
+    or hostile values are dropped rather than written.
+    """
+    global _cache
+    with _lock:
+        current = load()
+        if not _last_read_ok:
+            # The file exists but could not be read: writing now would replace
+            # the user's real settings with defaults. Refuse; retry later.
+            return dict(current)
+        for k, v in update.items():
+            if k not in DEFAULTS or not _valid_value(k, v):
+                continue
+            current[k] = bool(v) if k in _BOOL_KEYS else v
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(SETTINGS_FILE.parent), suffix=".tmp", prefix="settings-")
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                json.dump(current, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())     # survive power loss between write and rename
+            os.replace(tmp_name, SETTINGS_FILE)
+        except BaseException:            # any failure must not strand a .tmp file
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        _cache = current
+        return dict(current)
+
+
+def get(key: str):
+    return load().get(key, DEFAULTS.get(key))

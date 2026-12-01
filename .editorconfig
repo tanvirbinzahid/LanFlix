@@ -1,0 +1,17 @@
+root = true
+
+[*]
+charset = utf-8
+indent_style = space
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{py,qml}]
+indent_size = 4
+
+[*.{ps1,bat,vbs,cs}]
+indent_size = 4
+end_of_line = crlf
+
+[*.{json,toml,yml,yaml,md}]
+indent_size = 2

@@ -1,0 +1,55 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Test: unit (fast)",
+      "type": "shell",
+      "command": ".venv/Scripts/python.exe -m pytest -q --ignore=tests/test_selftest.py",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "Test: all (unit + GUI selftest)",
+      "type": "shell",
+      "command": ".venv/Scripts/python.exe -m pytest -q",
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Lint (ruff)",
+      "type": "shell",
+      "command": ".venv/Scripts/ruff.exe check .",
+      "problemMatcher": []
+    },
+    {
+      "label": "Compile check",
+      "type": "shell",
+      "command": ".venv/Scripts/python.exe -m compileall -q app tests",
+      "problemMatcher": []
+    },
+    {
+      "label": "Deploy: dry run",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1",
+      "problemMatcher": []
+    },
+    {
+      "label": "Deploy: apply + restart GUI",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -Apply -Restart",
+      "dependsOn": [
+        "Test: all (unit + GUI selftest)"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "Build release zip",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File build-release.ps1",
+      "problemMatcher": []
+    }
+  ]
+}

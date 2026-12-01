@@ -1,0 +1,35 @@
+# --- never commit: runtime state, secrets, user data -----------------
+/settings.json
+/mount-links.json
+/mount-links.json.*
+*.log
+crash-stack.log
+media-mount/
+.rclone-cache/
+TEMp/
+Backups/
+
+# --- large or machine-specific binaries ------------------------------
+pyside6_deps/
+rclone/
+runtime/
+python*.exe
+pythonw*.exe
+*.dll
+DLLs/
+Lib/
+build/
+# build-release.ps1 compiles LANflix.exe fresh from tools/LANflixLauncher.cs
+tools/*.exe
+dist/
+For Release/
+
+# --- dev artifacts ---------------------------------------------------
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.selftest/
+*.bak-*
+*.tmp

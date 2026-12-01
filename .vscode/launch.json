@@ -1,0 +1,52 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Selftest (offscreen, debuggable)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tests/selftest.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Selftest (visible window)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tests/selftest.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "env": {
+        "PLEXCTRL_VISUAL": "1"
+      }
+    },
+    {
+      "name": "Run LANflix UI from repo (safe dev mode)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/plex-controller.pyw",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true,
+      "env": {
+        "PLEXCTRL_SELFTEST": "1",
+        "PLEXCTRL_NO_AUTOSTART": "1",
+        "PLEXCTRL_DEV": "1",
+        "PLEXCTRL_SETTINGS": "${workspaceFolder}/.selftest/dev-settings.json"
+      }
+    },
+    {
+      "name": "Current test file (pytest)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": [
+        "${file}",
+        "-q"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ]
+}
