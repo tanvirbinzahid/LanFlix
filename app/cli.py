@@ -1,569 +1,322 @@
-"""LANflix command-line interface (Linux; also runs on Windows for the
-server/link/Plex commands).
+"""LANflix command line — everything the Windows dashboard does, from a terminal.
 
-    lanflix doctor                      check rclone, FUSE, Plex, config
-    lanflix status [--json]             mount + Plex at a glance
-    lanflix server list|add ...         HTTP (h5ai) or FTP servers as rclone remotes
-    lanflix link list|add|use|remove    which remote mounts to which folder
-    lanflix mount [--foreground]        mount the active link
-    lanflix unmount [--lazy]
-    lanflix plex libraries|scan|protect-trash
-    lanflix service install|uninstall   systemd --user unit that keeps the mount up
+    lanflix dashboard            live terminal dashboard (health, pipeline, libraries, logs)
+    lanflix status | health      one-shot overview / detailed mount health
+    lanflix setup | doctor       first-run wizard / environment check
+    lanflix server ...           HTTP (h5ai) or FTP servers as rclone remotes
+    lanflix link ...             which server mounts to which folder
+    lanflix mount|unmount|remount
+    lanflix plex ...             start/stop/restart, libraries, scan, add/edit/remove, trash guard
+    lanflix settings ...         mount/cache settings and presets
+    lanflix quicklinks ...       shortcut links
+    lanflix logs [rclone|plex|events] [-f]
+    lanflix watch | service ...  background auto-heal + Plex watchdog (systemd --user)
 
-Standard library only (no Qt). Shares app/links.py, app/remotes.py,
-app/rclone.py and app/plexm.py with the Windows dashboard, so validation and
-safety rules are identical on both platforms. State lives in
-~/.config/lanflix (override with $LANFLIX_HOME).
+Standard library only. State in ~/.config/lanflix (override: $LANFLIX_HOME).
 """
-
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import shutil
 import subprocess
 import sys
-import time
-from pathlib import Path
 
-from . import __version__, links, remotes
-from .config import DATA_DIR, ROOT
-from .util import CREATE_NO_WINDOW, count_dir_entries
+from . import __version__, links
+from . import cli_manage as m
+from .config import DATA_DIR
+from .term import BAD, OK, WARN, c, header, out, table
 
-IS_TTY = sys.stdout.isatty()
-OK, BAD, WARN = (
-    ("\033[32m✓\033[0m", "\033[31m✗\033[0m", "\033[33m!\033[0m")
-    if IS_TTY
-    else ("[ok]", "[!!]", "[--]")
-)
-UNIT_NAME = "lanflix-mount.service"
+unit_text = m.unit_text          # re-exported (tests, docs)
+_STY = {"ok": "ok", "slow": "warn", "degraded": "warn", "disconnected": "bad"}
 
 
-def _out(sym: str, msg: str) -> None:
-    print(f"  {sym} {msg}")
+def _ago(s) -> str:
+    if s is None:
+        return "—"
+    s = int(s)
+    return f"{s}s" if s < 120 else (f"{s // 60} min" if s < 7200 else f"{s // 3600} h")
 
 
-def _fusermount() -> str | None:
-    return shutil.which("fusermount3") or shutil.which("fusermount")
+# ── status / health ─────────────────────────────────────────────────────
+def cmd_status(a) -> int:
+    from .engine import Engine, recent_events
+    from .tui import stages
+    st = Engine(heal=False).status()
+    if a.json:
+        print(json.dumps(st, indent=2, default=str))
+        return 0 if st["mount"]["healthy"] else 1
+    h = st["health"]
+    print(c(f"\n  ● {h.get('title')}", _STY.get(h["state"], "accent")) + c(f"   {h.get('why', '')}", "dim"))
+    print("\n  " + c("  ──▶  ", "dim").join(c("● " + n, s) for n, s in stages(st)))
+    lk = st["link"]
+    header("MOUNT", f"{lk['remote']} → {lk['target']}")
+    lat, cache, cnt = h.get("latency_ms"), h.get("cache"), h.get("listing_count")
+    table([["listing", f"{cnt if cnt is not None else '—'} folders",
+            "latency", f"{lat:.0f} ms" if lat is not None else "—"],
+           ["rclone up", _ago(h.get("rclone_uptime_s")), "remote errors (5 min)", h.get("remote_errors", 0)],
+           ["cache", f"{cache['used_gb']} / {cache['limit_gb']} GB" if cache else "—",
+            "last healthy", f"{_ago(h.get('last_ok_ago_s'))} ago" if h.get("last_ok_ago_s") is not None else "—"]])
+    p = st["plex"]
+    header("PLEX", "reachable" if p["reachable"] else "not reachable")
+    for lb in p["libraries"]:
+        miss = [x for x in lb.get("paths", []) if not os.path.isdir(x)]
+        n = "—" if lb.get("count") is None else f"{int(lb['count']):,}"
+        print(f"    {lb['title']:<26} {n:>8}  "
+              + (c(f"⚠ {len(miss)} folder(s) missing", "warn") if miss else c("✓", "ok")))
+    sysi = st["system"]
+    header("SYSTEM", sysi["hostname"])
+    print(f"    CPU {sysi['cpu_pct']}%   RAM {sysi['memory'].get('used_pct', '—')}%   "
+          f"uptime {sysi['uptime_hours']:.0f} h")
+    ev = recent_events(5)
+    if ev:
+        header("RECENT EVENTS")
+        for e in ev:
+            print(c("    " + e, "dim"))
+    print()
+    return 0 if st["mount"]["healthy"] else 1
 
 
-def _active() -> dict:
-    return links.active()
+def cmd_health(_a) -> int:
+    from .health import HealthModel
+    d = HealthModel().diagnostics()
+    print(c(f"\n  {d['state'].upper()} — {d.get('title')}", _STY.get(d["state"], "accent")))
+    print(f"  {d.get('why', '')}\n")
+    table([[k, v if v is not None else "—"] for k, v in (
+        ("listing count", d.get("listing_count")), ("latency ms", d.get("latency_ms")),
+        ("remote errors (5 min)", d.get("remote_errors")), ("rclone uptime", _ago(d.get("rclone_uptime_s"))),
+        ("cache", d.get("cache")), ("suggested", ", ".join(d.get("actions") or []) or "—"))])
+    return 0 if d["state"] in ("ok", "slow") else 1
 
 
-def _mounted(target: str) -> bool:
-    return os.path.ismount(target)
-
-
-def _entries(target: str) -> int:
-    return count_dir_entries(Path(target), timeout=5.0)
-
-
-def _rclone_ok() -> tuple[str, str]:
-    from .rclone import RcloneManager, detect_rclone
-
-    exe = detect_rclone()
-    ver = RcloneManager.version() if Path(exe).exists() or shutil.which(exe) else "unknown"
-    return exe, ver
-
-
-# ── doctor ──────────────────────────────────────────────────────────────
+# ── doctor / setup ──────────────────────────────────────────────────────
 def cmd_doctor(_a) -> int:
+    from .config import load
+    from .plexm import PlexManager, _read_token, plex_base_url
+    from .rclone import RcloneManager, detect_rclone
     problems = 0
-    print(f"LANflix {__version__} doctor  (config: {DATA_DIR})")
+    print(c(f"\n  LANflix {__version__} doctor", "title") + c(f"   config: {DATA_DIR}", "dim"))
     v = sys.version_info
-    if v >= (3, 10):
-        _out(OK, f"Python {v.major}.{v.minor}")
-    else:
-        _out(BAD, f"Python {v.major}.{v.minor} - need 3.10+")
-        problems += 1
-
-    exe, ver = _rclone_ok()
+    out(OK if v >= (3, 10) else BAD, f"Python {v.major}.{v.minor}" + ("" if v >= (3, 10) else " — need 3.10+"))
+    problems += v < (3, 10)
+    ver = RcloneManager.version()
     if ver != "unknown":
-        _out(OK, f"{ver} ({exe})")
+        out(OK, f"{ver}  ({detect_rclone()})")
     else:
-        _out(
-            BAD,
-            "rclone not found - install it: sudo apt install rclone  (or https://rclone.org/install/)",
-        )
+        out(BAD, "rclone not found — curl https://rclone.org/install.sh | sudo bash")
         problems += 1
-
     if os.name != "nt":
-        if os.path.exists("/dev/fuse") and _fusermount():
-            _out(OK, f"FUSE available ({_fusermount()})")
+        fm = shutil.which("fusermount3") or shutil.which("fusermount")
+        if os.path.exists("/dev/fuse") and fm:
+            out(OK, f"FUSE available ({fm})")
         else:
-            _out(BAD, "FUSE missing - sudo apt install fuse3")
+            out(BAD, "FUSE missing — sudo apt install fuse3")
             problems += 1
         try:
-            allow = any(
-                ln.strip() == "user_allow_other"
-                for ln in Path("/etc/fuse.conf").read_text().splitlines()
-            )
+            allow = "user_allow_other" in [ln.strip() for ln in open("/etc/fuse.conf")]
         except OSError:
             allow = False
-        if allow:
-            _out(
-                OK,
-                "user_allow_other is enabled (use --allow-other so the 'plex' user can read the mount)",
-            )
+        if not allow:
+            out(WARN, "user_allow_other is off — Plex (user 'plex') can't read the mount. "
+                      "Fix: echo user_allow_other | sudo tee -a /etc/fuse.conf")
+        elif not load().get("allow_other"):
+            out(WARN, "user_allow_other is on but unused — lanflix settings set allow_other true")
         else:
-            _out(
-                WARN,
-                "user_allow_other is off in /etc/fuse.conf - Plex (runs as user 'plex') "
-                "will not see the mount. Fix: echo user_allow_other | sudo tee -a /etc/fuse.conf",
-            )
-
+            out(OK, "mount is shared with other users (allow_other)")
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        _out(OK, f"config folder writable: {DATA_DIR}")
+        out(OK, f"config folder writable: {DATA_DIR}")
     except OSError as e:
-        _out(BAD, f"cannot create {DATA_DIR}: {e}")
+        out(BAD, f"cannot create {DATA_DIR}: {e}")
         problems += 1
-
-    act = _active()
+    act = links.active()
     why = links.protected_reason(act["target"])
-    if why:
-        _out(BAD, f"active link '{act['name']}' target is not allowed: {why}")
-        problems += 1
-    else:
-        _out(OK, f"active link '{act['name']}': {act['remote']} -> {act['target']}")
-    if act["remote"].split(":")[0] not in _remote_names():
-        _out(
-            WARN,
-            f"remote '{act['remote']}' is not configured - add it with: lanflix server add ...",
-        )
-
-    from .plexm import PlexManager, plex_base_url, _read_token
-
+    out(BAD if why else OK,
+        f"active link '{act['name']}': {act['remote']} → {act['target']}" + (f" — {why}" if why else ""))
+    problems += bool(why)
+    if act["remote"].split(":")[0] not in RcloneManager.list_remotes():
+        out(WARN, f"remote '{act['remote']}' is not configured — lanflix server add …")
     if PlexManager.reachable():
-        _out(OK, f"Plex reachable at {plex_base_url()}")
+        out(OK, f"Plex reachable at {plex_base_url()}")
         if not _read_token():
-            _out(WARN, "no Plex token found - set LANFLIX_PLEX_TOKEN for library commands")
+            out(WARN, "no Plex token — set LANFLIX_PLEX_TOKEN for library commands")
     else:
-        _out(
-            WARN,
-            f"Plex not reachable at {plex_base_url()} (install Plex Media Server, "
-            "or set plex_base_url)",
-        )
-
+        out(WARN, f"Plex not reachable at {plex_base_url()}")
     if os.name != "nt" and shutil.which("systemctl"):
-        r = subprocess.run(
-            ["systemctl", "--user", "is-system-running"], capture_output=True, text=True, timeout=10
-        )
+        r = subprocess.run(["systemctl", "--user", "is-system-running"],
+                           capture_output=True, text=True, timeout=10)
         state = (r.stdout or "").strip() or "unavailable"
-        _out(
-            OK if state in ("running", "degraded") else WARN,
-            f"systemd --user: {state}"
-            + ("" if state in ("running", "degraded") else " (lanflix service needs it)"),
-        )
-    print("\n" + ("All good." if problems == 0 else f"{problems} problem(s) found."))
-    return 0 if problems == 0 else 1
+        out(OK if state in ("running", "degraded") else WARN, f"systemd --user: {state}")
+    print("\n  " + (c("All good.", "ok") if not problems else c(f"{problems} problem(s) found.", "bad")))
+    return 0 if not problems else 1
 
 
-def _remote_names() -> list[str]:
+def _ask(prompt: str, default: str = "") -> str:
+    v = input(f"  {prompt}" + (c(f" [{default}]", "dim") if default else "") + ": ").strip()
+    return v or default
+
+
+def cmd_setup(_a) -> int:
+    """Interactive first-run wizard: check → server → folder → Plex → save."""
+    import getpass
+
+    from . import config, remotes, setup
     from .rclone import RcloneManager
-
-    return RcloneManager.list_remotes()
-
-
-# ── status ──────────────────────────────────────────────────────────────
-def _status() -> dict:
-    from .plexm import PlexManager
-    from .rclone import RcloneManager
-
-    act = _active()
-    t = act["target"]
-    mounted = _mounted(t)
-    n = _entries(t) if mounted else 0
-    st = {
-        "link": act,
-        "mounted": mounted,
-        "entries": n,
-        "healthy": mounted and n > 0,
-        "rclone_pids": [p["pid"] for p in RcloneManager.processes()],
-        "plex": {"reachable": PlexManager.reachable()},
-    }
-    if st["plex"]["reachable"]:
-        libs = PlexManager.libraries()
-        st["plex"]["libraries"] = [
-            {
-                "key": lb["key"],
-                "title": lb["title"],
-                "count": lb.get("count"),
-                "missing_paths": [p for p in lb.get("paths", []) if not os.path.isdir(p)],
-            }
-            for lb in libs
-        ]
-    return st
-
-
-def cmd_status(a) -> int:
-    st = _status()
-    if a.json:
-        print(json.dumps(st, indent=2))
-        return 0 if st["healthy"] else 1
-    lk = st["link"]
-    print(f"Link    {lk['name']}: {lk['remote']} -> {lk['target']}")
-    if st["healthy"]:
-        _out(OK, f"mounted, {st['entries']} top-level folders")
-    elif st["mounted"]:
-        _out(WARN, "mounted but empty or not answering")
-    else:
-        _out(BAD, "not mounted  (lanflix mount)")
-    _out(
-        OK if st["rclone_pids"] else WARN,
-        f"rclone processes: {', '.join(map(str, st['rclone_pids'])) or 'none'}",
-    )
-    p = st["plex"]
-    if not p["reachable"]:
-        _out(WARN, "Plex not reachable")
-        return 0 if st["healthy"] else 1
-    _out(OK, f"Plex up, {len(p.get('libraries', []))} libraries")
-    for lb in p.get("libraries", []):
-        cnt = "?" if lb["count"] is None else lb["count"]
-        miss = f"  {WARN} missing: {', '.join(lb['missing_paths'])}" if lb["missing_paths"] else ""
-        print(f"      {lb['title']:<28} {cnt:>7} items{miss}")
-    return 0 if st["healthy"] else 1
-
-
-# ── servers ─────────────────────────────────────────────────────────────
-def cmd_server_list(_a) -> int:
-    from .rclone import remote_info
-
-    rows = remote_info()
-    if not rows:
-        print("No servers yet. Add one: lanflix server add http NAME URL")
-        return 0
-    for r in rows:
-        print(f"  {r['name']:<20} {r.get('type', ''):<7} {r.get('url') or r.get('host') or ''}")
-    return 0
-
-
-def cmd_server_add(a) -> int:
-    spec = {"name": a.name, "kind": a.kind, "address": a.address}
-    if a.kind == "ftp":
-        spec.update(port=a.port or "", tls=a.tls)
-        if a.user:
-            spec["user"] = a.user
-            spec["password"] = (
-                sys.stdin.readline().rstrip("\n")
-                if a.password_stdin
-                else getpass.getpass(f"FTP password for {a.user}: ")
-            )
-    print("Testing the connection...")
-    r = remotes.add_server(spec)
-    print(("  " + OK + " " if r["ok"] else "  " + BAD + " ") + r["msg"])
-    if r["ok"]:
-        print(f"\nNext: lanflix link add {a.name} {r['remote']} ~/media-mount/{a.name}")
-    return 0 if r["ok"] else 1
-
-
-# ── links ───────────────────────────────────────────────────────────────
-def cmd_link_list(_a) -> int:
-    d = links.load_links()
-    for lk in d["links"]:
-        mark = "*" if lk["name"] == d["active"] else " "
-        print(f" {mark} {lk['name']:<20} {lk['remote']:<28} -> {lk['target']}")
-    if not links.LINKS_FILE.exists():
-        print("   (default link - nothing saved yet)")
-    return 0
-
-
-def _save(active: str, entries: list[dict]) -> int:
-    r = links.save_registry(active, entries)
-    print(("  " + OK + " " if r["ok"] else "  " + BAD + " ") + r["msg"])
-    return 0 if r["ok"] else 1
-
-
-def cmd_link_add(a) -> int:
-    d = links.load_links()
-    target = os.path.abspath(os.path.expanduser(a.target))
-    if any(lk["name"] == a.name for lk in d["links"]):
-        print(f"  {BAD} a link named '{a.name}' exists")
-        return 1
-    keep = d["links"] if links.LINKS_FILE.exists() else []  # don't persist the seed
-    entries = keep + [{"name": a.name, "remote": a.remote, "target": target}]
-    active = a.name if (a.activate or not keep) else d["active"]
-    return _save(active, entries)
-
-
-def cmd_link_use(a) -> int:
-    d = links.load_links()
-    if not any(lk["name"] == a.name for lk in d["links"]):
-        print(f"  {BAD} no link named '{a.name}'")
-        return 1
-    rc = _save(a.name, d["links"])
-    if rc == 0 and any(_mounted(lk["target"]) for lk in d["links"]):
-        print("  Remount to apply: lanflix unmount && lanflix mount")
-    return rc
-
-
-def cmd_link_remove(a) -> int:
-    d = links.load_links()
-    if a.name == d["active"]:
-        print(f"  {BAD} '{a.name}' is the active link - 'lanflix link use' another first")
-        return 1
-    rest = [lk for lk in d["links"] if lk["name"] != a.name]
-    if len(rest) == len(d["links"]):
-        print(f"  {BAD} no link named '{a.name}'")
-        return 1
-    return _save(d["active"], rest)
-
-
-# ── mount ───────────────────────────────────────────────────────────────
-def _mount_args(allow_other: bool) -> list[str]:
-    from .rclone import build_mount_args
-
-    args = build_mount_args()
-    if allow_other:
-        args.append("--allow-other")
-    return args
-
-
-def cmd_mount(a) -> int:
-    act = _active()
-    t = act["target"]
-    why = links.protected_reason(t)
-    if why:
-        print(f"  {BAD} refusing to mount: {why}")
-        return 1
-    if _mounted(t):
-        print(f"  {OK} already mounted at {t}")
-        return 0
-    if os.path.isdir(t) and os.listdir(t):
-        # rclone would mount OVER the files and hide them; never do that.
-        print(f"  {BAD} {t} already contains files - point the link at an empty folder")
-        return 1
-    os.makedirs(t, exist_ok=True)  # FUSE needs an existing, empty dir
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    args = _mount_args(a.allow_other)
-    if a.foreground:  # for systemd (Type=notify): become rclone
-        os.execvp(args[0], args)
-    p = subprocess.Popen(
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=(os.name != "nt"),
-        creationflags=CREATE_NO_WINDOW,
-    )
-    for waited in range(a.timeout):
-        time.sleep(1)
-        if p.poll() is not None:
-            print(f"  {BAD} rclone exited ({p.returncode}) - see {DATA_DIR / 'rclone-mount.log'}")
+    print(c("\n  LANflix setup", "title") + c("   Ctrl+C to quit at any time", "dim"))
+    header("1 · SYSTEM CHECK")
+    for r in setup.probe_all().get("rows", []):
+        out(OK if r.get("ok") else WARN, f"{r['label']:<16} {r['detail']}")
+    header("2 · MEDIA SERVER")
+    names = RcloneManager.list_remotes()
+    if names:
+        print("  Configured: " + ", ".join(names))
+    remote = _ask("Server to mount (name, or 'new')", names[0] if names else "new")
+    if remote == "new":
+        spec = {"kind": _ask("Type: http or ftp", "http"), "name": _ask("Name (no spaces)", "MyServer")}
+        spec["address"] = _ask("Address (e.g. http://172.16.50.14/DHAKA-FLIX-14/ or ftp://10.0.0.5/)")
+        if spec["kind"] == "ftp" and _ask("Login needed? y/n", "n").lower().startswith("y"):
+            spec["user"] = _ask("Username")
+            spec["password"] = getpass.getpass("  Password: ")
+        print("  Testing…")
+        r = remotes.add_server(spec)
+        out(OK if r["ok"] else BAD, r["msg"])
+        if not r["ok"]:
             return 1
-        if _mounted(t) and _entries(t) > 0:
-            print(f"  {OK} mounted {act['remote']} at {t} in {waited + 1}s (rclone pid {p.pid})")
-            return 0
-    print(f"  {WARN} not ready after {a.timeout}s; rclone pid {p.pid} still running")
-    return 1
-
-
-def cmd_unmount(a) -> int:
-    t = _active()["target"]
-    if not _mounted(t):
-        print(f"  {OK} {t} is not mounted")
-        return 0
-    fm = _fusermount()
-    cmd = [fm, "-u"] + (["-z"] if a.lazy else []) + [t] if fm else ["umount", t]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if r.returncode != 0:
-        print(f"  {BAD} {(r.stderr or '').strip()}  (busy? close programs using it, or --lazy)")
+        remote = r["remote"]
+    elif ":" not in remote:
+        remote += ":"
+    header("3 · MOUNT FOLDER")
+    target = os.path.abspath(os.path.expanduser(_ask("Folder Plex will scan", str(links.DEFAULT_TARGET))))
+    why = links.protected_reason(target)
+    try:
+        busy = os.path.isdir(target) and bool(os.listdir(target)) and not m._mounted(target)
+    except OSError:                               # e.g. a dead mount left by a crash
+        busy = False
+    if why or busy:
+        out(BAD, why or f"{target} already has files — choose an empty or new folder")
         return 1
-    for _ in range(15):  # wait for the mount AND its rclone process to go away
-        if not _mounted(t) and not _mount_pids(t):
-            break
-        time.sleep(1)
-    left = _mount_pids(t)
-    print(f"  {OK} unmounted {t}" + (f" (rclone {left} still exiting)" if left else ""))
+    header("4 · PLEX")
+    plex_url = _ask("Plex address", config.load().get("plex_base_url") or "http://127.0.0.1:32400")
+    keep = [lk for lk in (links.load_links()["links"] if links.LINKS_FILE.exists() else [])
+            if lk["name"] != "main"]                     # merge, never wipe other links
+    r = links.save_registry("main", keep + [{"name": "main", "remote": remote, "target": target}])
+    out(OK if r["ok"] else BAD, r["msg"])
+    if not r["ok"]:
+        return 1
+    config.save({"plex_base_url": plex_url, "first_run_done": True})
+    out(OK, "settings saved")
+    print(c("\n  Next:  lanflix mount  →  lanflix service install --enable  →  lanflix dashboard\n", "accent"))
     return 0
 
 
-def _mount_pids(target: str) -> list[int]:
-    """rclone processes whose command line mounts *target* (Linux /proc)."""
-    if os.name == "nt":
-        return []
-    out = []
-    for d in os.listdir("/proc"):
-        if d.isdigit():
-            try:
-                with open(f"/proc/{d}/cmdline", "rb") as f:
-                    argv = f.read().split(b"\0")
-            except OSError:
-                continue
-            if (
-                argv
-                and argv[0].endswith(b"rclone")
-                and b"mount" in argv
-                and target.encode() in argv
-            ):
-                out.append(int(d))
-    return out
-
-
-# ── plex ────────────────────────────────────────────────────────────────
-def cmd_plex(a) -> int:
-    from .plexm import PlexManager
-
-    if a.action == "libraries":
-        libs = PlexManager.libraries()
-        if not libs:
-            print("  no libraries (or Plex not reachable / no token)")
-            return 1
-        for lb in libs:
-            cnt = "?" if lb.get("count") is None else lb["count"]
-            print(
-                f"  {lb['key']:>3}  {lb['title']:<28} {lb['type']:<6} {cnt:>7}  "
-                + ", ".join(lb.get("paths", []))
-            )
+def cmd_dashboard(a) -> int:
+    from . import tui
+    if a.once:
+        from .engine import Engine
+        print(tui.render_text(Engine(heal=False).status(), shutil.get_terminal_size((100, 30)).columns))
         return 0
-    if a.action == "scan":
-        if a.key:
-            r = PlexManager.scan_library(a.key)
-        else:
-            r = PlexManager.scan_all()
-    else:  # protect-trash
-        r = PlexManager.protect_trash()
-    r = r if isinstance(r, dict) else {"ok": bool(r), "msg": str(r)}
-    print(("  " + OK + " " if r.get("ok") else "  " + BAD + " ") + str(r.get("msg", "")))
-    return 0 if r.get("ok") else 1
-
-
-# ── systemd service ─────────────────────────────────────────────────────
-def _unit_path() -> Path:
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "systemd" / "user" / UNIT_NAME
-
-
-def unit_text(allow_other: bool) -> str:
-    launcher = ROOT / "lanflix"
-    mount = f"{sys.executable} {launcher} mount --foreground" + (
-        " --allow-other" if allow_other else ""
-    )
-    return f"""[Unit]
-Description=LANflix media mount (rclone)
-Documentation=https://github.com/tanvirbinzahid/LanFlix
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=notify
-Environment=LANFLIX_HOME={DATA_DIR}
-ExecStart={mount}
-ExecStop={sys.executable} {launcher} unmount --lazy
-Restart=on-failure
-RestartSec=15
-TimeoutStartSec=120
-
-[Install]
-WantedBy=default.target
-"""
-
-
-def cmd_service(a) -> int:
-    if os.name == "nt":
-        print("  The service is Linux-only; on Windows the installer handles autostart.")
+    try:
+        import curses  # noqa: F401
+    except ImportError:
+        print("The live dashboard needs curses (Linux/macOS). Use: lanflix dashboard --once")
         return 1
-    path = _unit_path()
-    sc = ["systemctl", "--user"]
-    if a.action == "install":
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(unit_text(a.allow_other))
-        print(f"  {OK} wrote {path}")
-        if a.enable:
-            for c in (sc + ["daemon-reload"], sc + ["enable", "--now", UNIT_NAME]):
-                r = subprocess.run(c, capture_output=True, text=True, timeout=120)
-                if r.returncode != 0:
-                    print(f"  {BAD} {' '.join(c)}: {(r.stderr or '').strip()}")
-                    return 1
-            print(f"  {OK} enabled and started {UNIT_NAME}")
-        else:
-            print(
-                f"  Start it: systemctl --user daemon-reload && systemctl --user enable --now {UNIT_NAME}"
-            )
-        print("  Mount at boot without logging in: sudo loginctl enable-linger $USER")
-        return 0
-    subprocess.run(sc + ["disable", "--now", UNIT_NAME], capture_output=True, timeout=60)
-    if path.exists():
-        path.unlink()
-    subprocess.run(sc + ["daemon-reload"], capture_output=True, timeout=60)
-    print(f"  {OK} removed {UNIT_NAME}")
-    return 0
+    return tui.run(heal=a.heal, interval=a.interval)
 
 
-# ── argument parsing ────────────────────────────────────────────────────
+# ── parser ──────────────────────────────────────────────────────────────
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="lanflix", description="Turn your local ISP server into your own Plex library."
-    )
+    p = argparse.ArgumentParser(prog="lanflix",
+                                description="Turn your local ISP server into your own Plex library.")
     p.add_argument("--version", action="version", version=f"LANflix {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    sub.add_parser("doctor", help="check rclone, FUSE, Plex and config").set_defaults(fn=cmd_doctor)
-    s = sub.add_parser("status", help="mount and Plex status")
-    s.add_argument("--json", action="store_true")
-    s.set_defaults(fn=cmd_status)
+    def cmd(name, fn, help_):
+        sp = sub.add_parser(name, help=help_)
+        sp.set_defaults(fn=fn)
+        return sp
 
-    srv = sub.add_parser("server", help="media servers (rclone remotes)").add_subparsers(
-        dest="sub", required=True
-    )
-    srv.add_parser("list").set_defaults(fn=cmd_server_list)
-    add = srv.add_parser("add", help="add an HTTP (h5ai) or FTP server")
-    add.add_argument("kind", choices=["http", "ftp"])
-    add.add_argument("name", help="e.g. DhakaFlix14")
-    add.add_argument(
-        "address", help="http://172.16.50.14/DHAKA-FLIX-14/  or  ftp://10.16.100.244/Movies"
-    )
-    add.add_argument("--port", type=int)
-    add.add_argument("--user", help="FTP username (default: anonymous); password is prompted")
-    add.add_argument(
-        "--password-stdin", action="store_true", help="read the FTP password from stdin"
-    )
-    add.add_argument("--tls", action="store_true", help="explicit FTPS")
-    add.set_defaults(fn=cmd_server_add)
+    d = cmd("dashboard", cmd_dashboard, "live terminal dashboard")
+    d.add_argument("--heal", action="store_true", help="also auto-heal (skip if `lanflix watch` runs)")
+    d.add_argument("--interval", type=float, default=2.5)
+    d.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    cmd("status", cmd_status, "overview: pipeline, mount, Plex, system").add_argument("--json", action="store_true")
+    cmd("health", cmd_health, "detailed mount health verdict")
+    cmd("doctor", cmd_doctor, "check rclone, FUSE, Plex and config")
+    cmd("setup", cmd_setup, "interactive first-run wizard")
 
-    lk = sub.add_parser("link", help="which remote mounts to which folder").add_subparsers(
-        dest="sub", required=True
-    )
-    lk.add_parser("list").set_defaults(fn=cmd_link_list)
+    srv = sub.add_parser("server", help="media servers (rclone remotes)").add_subparsers(dest="sub", required=True)
+    srv.add_parser("list").set_defaults(fn=m.server_list)
+    sa = srv.add_parser("add", help="add an HTTP (h5ai) or FTP server")
+    sa.add_argument("kind", choices=["http", "ftp"])
+    sa.add_argument("name")
+    sa.add_argument("address")
+    sa.add_argument("--port", type=int)
+    sa.add_argument("--user", help="FTP username (default anonymous); password is prompted")
+    sa.add_argument("--password-stdin", action="store_true")
+    sa.add_argument("--tls", action="store_true", help="explicit FTPS")
+    sa.set_defaults(fn=m.server_add)
+
+    lk = sub.add_parser("link", help="which server mounts to which folder").add_subparsers(dest="sub", required=True)
+    lk.add_parser("list").set_defaults(fn=m.link_list)
     la = lk.add_parser("add")
-    la.add_argument("name")
-    la.add_argument("remote")
-    la.add_argument("target")
-    la.add_argument("--activate", action="store_true", help="make it the active link")
-    la.set_defaults(fn=cmd_link_add)
-    lu = lk.add_parser("use")
+    for x in ("name", "remote", "target"):
+        la.add_argument(x)
+    la.add_argument("--activate", action="store_true")
+    la.set_defaults(fn=m.link_add)
+    le = lk.add_parser("edit")
+    le.add_argument("name")
+    le.add_argument("--remote")
+    le.add_argument("--target")
+    le.add_argument("--rename")
+    le.set_defaults(fn=m.link_edit)
+    lu = lk.add_parser("use", help="activate a link (remounts if mounted)")
     lu.add_argument("name")
-    lu.set_defaults(fn=cmd_link_use)
+    lu.add_argument("--no-remount", action="store_true")
+    lu.set_defaults(fn=m.link_use)
     lr = lk.add_parser("remove")
     lr.add_argument("name")
-    lr.set_defaults(fn=cmd_link_remove)
+    lr.set_defaults(fn=m.link_remove)
 
-    m = sub.add_parser("mount", help="mount the active link")
-    m.add_argument(
-        "--foreground", action="store_true", help="run rclone in the foreground (systemd)"
-    )
-    m.add_argument(
-        "--allow-other", action="store_true", help="let other users (Plex) read the mount"
-    )
-    m.add_argument("--timeout", type=int, default=60)
-    m.set_defaults(fn=cmd_mount)
-    u = sub.add_parser("unmount", help="unmount the active link")
-    u.add_argument("--lazy", action="store_true")
-    u.set_defaults(fn=cmd_unmount)
+    mo = cmd("mount", m.mount, "mount the active link")
+    mo.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    mo.add_argument("--allow-other", action="store_true", help="let other users (Plex) read the mount")
+    mo.add_argument("--timeout", type=int, default=60)
+    cmd("unmount", m.unmount, "unmount the active link")
+    cmd("remount", m.remount, "unmount + mount (applies new settings)").add_argument("--timeout", type=int, default=60)
 
-    px = sub.add_parser("plex", help="Plex libraries")
-    px.add_argument("action", choices=["libraries", "scan", "protect-trash"])
-    px.add_argument("key", nargs="?", help="library key for scan (default: all)")
-    px.set_defaults(fn=cmd_plex)
+    px = cmd("plex", m.plex, "Plex: start/stop/restart, libraries, scan, add/edit/remove, open, trash")
+    px.add_argument("action", choices=["start", "stop", "restart", "libraries", "scan", "add", "edit",
+                                       "remove", "open", "trash", "protect-trash"])
+    px.add_argument("args", nargs="*")
+    px.add_argument("--name")
+    px.add_argument("--add", action="append")
+    px.add_argument("--remove", action="append")
+    px.add_argument("--force", action="store_true", help="scan even if the mount looks unhealthy")
+    px.add_argument("--yes", action="store_true")
 
-    sv = sub.add_parser("service", help="systemd --user unit that keeps the mount up")
-    sv.add_argument("action", choices=["install", "uninstall"])
-    sv.add_argument("--enable", action="store_true", help="also enable and start it now")
+    se = cmd("settings", m.settings, "show/set settings, cache presets")
+    se.add_argument("action", choices=["show", "set", "presets", "preset"])
+    se.add_argument("args", nargs="*")
+    ql = cmd("quicklinks", m.quicklinks, "shortcut links")
+    ql.add_argument("action", choices=["list", "add", "remove"])
+    ql.add_argument("args", nargs="*")
+    ql.add_argument("--icon")
+
+    lg = cmd("logs", m.logs, "rclone / plex / events log")
+    lg.add_argument("source", nargs="?", default="events", choices=["rclone", "plex", "events"])
+    lg.add_argument("-n", "--lines", type=int, default=40)
+    lg.add_argument("-f", "--follow", action="store_true")
+    lg.add_argument("--level", choices=["all", "warn", "error"], default="all")
+    lg.add_argument("--grep")
+
+    w = cmd("watch", m.watch, "auto-heal + Plex watchdog + trash guard (foreground)")
+    w.add_argument("--mount", action="store_true", help="mount at start if not mounted")
+    w.add_argument("--allow-other", action="store_true")
+    sv = cmd("service", m.service, "systemd --user service running `lanflix watch --mount`")
+    sv.add_argument("action", choices=["install", "uninstall", "status"])
+    sv.add_argument("--enable", action="store_true")
     sv.add_argument("--allow-other", action="store_true")
-    sv.set_defaults(fn=cmd_service)
     return p
 
 
@@ -572,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(a.fn(a) or 0)
     except KeyboardInterrupt:
+        print()
         return 130
 
 

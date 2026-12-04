@@ -92,7 +92,37 @@ def current_mount() -> Path:
 # `name:` / `name:/sub` — ≥2 chars before the colon, so drive paths (M:\…)
 # never match. Target: absolute Windows path (drive or UNC).
 _REMOTE_TOK_RE = re.compile(r"^[A-Za-z0-9_\- .]{2,}:")
-_TARGET_TOK_RE = re.compile(r"^(?:[A-Za-z]:[\\/].+|\\\\.+)$")
+_TARGET_TOK_RE = (re.compile(r"^(?:[A-Za-z]:[\\/].+|\\\\.+)$") if os.name == "nt"
+                  else re.compile(r"^/.+"))
+
+
+def _fuse_unmount(mount: Path) -> bool:
+    """Lazy-unmount a FUSE mount (Linux). True if nothing is mounted after."""
+    from .posix import is_mounted
+    if not is_mounted(mount):
+        return True
+    fm = shutil.which("fusermount3") or shutil.which("fusermount")
+    cmd = [fm, "-uz", str(mount)] if fm else ["umount", "-l", str(mount)]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return not is_mounted(mount)
+
+
+def _clear_stale_posix(mount: Path) -> str | None:
+    """Linux: a mount point left by a crashed rclone answers every access
+    with "Transport endpoint is not connected"; lazy-unmount it. The empty
+    folder is KEPT (FUSE mounts onto an existing folder)."""
+    if not _fuse_unmount(mount):
+        return f"A dead mount at {mount} could not be removed (fusermount -uz failed)"
+    try:
+        if mount.is_dir() and any(mount.iterdir()):
+            return (f"Mount folder {mount} already contains files — refusing to "
+                    f"mount over it. Point the link at an empty or new folder.")
+    except OSError as e:
+        return f"Cannot read {mount}: {e}"
+    return None
 
 
 def parse_mount_cmdline(cmd: str) -> dict | None:
@@ -137,6 +167,8 @@ def build_mount_args(settings: dict | None = None) -> list[str]:
         "--cache-dir", str(CACHE_DIR),
         "--buffer-size", str(s.get("buffer_size", "16M")),
     ]
+    if os.name != "nt" and (s.get("allow_other") or os.environ.get("LANFLIX_ALLOW_OTHER")):
+        args.append("--allow-other")      # let the 'plex' user read the FUSE mount
     bw = str(s.get("bwlimit", "off"))
     if bw != "off":
         args.extend(["--bwlimit", bw])
@@ -242,7 +274,11 @@ class RcloneManager:
         plain directory is renamed aside instead — no bytes are ever deleted.
         """
         mount = current_mount()
-        if RcloneManager.mount_processes() or not mount.exists():
+        if RcloneManager.mount_processes():
+            return None
+        if os.name != "nt":
+            return _clear_stale_posix(mount)
+        if not mount.exists():
             return None
         try:
             os.rmdir(str(mount))        # empty dir or dead junction only
@@ -267,8 +303,17 @@ class RcloneManager:
             # Only the PARENT may exist: WinFsp refuses to mount onto an
             # existing folder ("mountpoint path already exists"). Recreating
             # the mountpoint here made every in-app start/auto-heal fail.
-            os.makedirs(str(current_mount().parent), exist_ok=True)
-            subprocess.Popen(build_mount_args(), creationflags=CREATE_NO_WINDOW)
+            if os.name == "nt":
+                os.makedirs(str(current_mount().parent), exist_ok=True)
+                subprocess.Popen(build_mount_args(), creationflags=CREATE_NO_WINDOW)
+            else:
+                # FUSE needs the (empty) folder to EXIST; own session so the
+                # mount outlives the CLI/daemon that started it.
+                os.makedirs(str(current_mount()), exist_ok=True)
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                subprocess.Popen(build_mount_args(), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
         except Exception as e:
             return {"ok": False, "msg": f"Start failed: {e}"}
         waited = 0
@@ -277,7 +322,7 @@ class RcloneManager:
             waited += 3
             RcloneManager._cache.invalidate()
             if not RcloneManager.is_running():
-                return {"ok": False, "msg": "rclone.exe died during mount"}
+                return {"ok": False, "msg": "rclone died during mount (see rclone-mount.log)"}
             if RcloneManager.mount_healthy():
                 return {"ok": True, "msg": f"Mounted in {waited}s"}
         return {"ok": False, "msg": f"Not ready after {timeout}s"}
@@ -311,6 +356,8 @@ class RcloneManager:
         RcloneManager._stop_intent.set()
         pids = [p["pid"] for p in RcloneManager.mount_processes()]
         terminate_pids(pids)
+        if os.name != "nt":                 # leave no dead FUSE mount behind
+            _fuse_unmount(current_mount())
         # Wait for the processes to actually leave the table; a dying rclone
         # otherwise makes the next start short-circuit on "Already mounted".
         wait_gone(lambda: RcloneManager.mount_processes(), timeout=15.0)
@@ -351,6 +398,12 @@ class RcloneManager:
         )
 
         def _get():
+            if os.name != "nt":
+                procs = processes_cmdline("rclone", ("mount",))
+                if not procs:
+                    return "N/A"
+                m = re.search(r"--dir-cache-time\s+(\S+)", procs[0]["cmd"])
+                return m.group(1) if m else "default"
             out = run_ps(script, timeout=5)
             return (out or "").strip() or "N/A"
 

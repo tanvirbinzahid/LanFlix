@@ -69,6 +69,9 @@ DEFAULTS: dict = {
     # answering (seen 2026-10-22: ~17 h wedged, process "Responding", HTTP
     # refused, so the dashboard and every client reported Plex offline).
     "plex_watchdog": True,
+    # Linux only: mount with --allow-other so the 'plex' user can read it
+    # (needs user_allow_other in /etc/fuse.conf). Ignored on Windows.
+    "allow_other": False,
     "first_run_done": False,     # welcome/setup screen shown until completeSetup() sets this
     # Detection overrides. These three are READ at call time by
     # rclone.detect_rclone() / plexm.detect_plex_exe() / plexm.plex_base_url()
@@ -85,6 +88,12 @@ DEFAULTS: dict = {
         {"name": "Media Folder", "url": "M:\\PLEX\\media-mount", "icon": "📁"},
     ],
 }
+
+if os.name != "nt":                  # Linux defaults: no Windows paths
+    DEFAULTS["links"] = [
+        {"name": "Plex Web", "url": "http://127.0.0.1:32400/web", "icon": "▶"},
+        {"name": "Media Folder", "url": str(Path.home() / "media-mount"), "icon": "📁"},
+    ]
 
 # Enumerated mount-option values — mirrors SettingsPage.qml's option lists.
 # save() rejects anything else, so a hand-edited or corrupt settings.json can
@@ -107,7 +116,7 @@ _RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive
 }
 _BOOL_KEYS = ("close_to_tray", "notifications", "notify_mount",
               "notify_plex", "auto_heal", "plex_trash_guard",
-              "plex_watchdog", "first_run_done")
+              "plex_watchdog", "first_run_done", "allow_other")
 
 # Quick links: [{name, url, icon}] — urls may be http(s), a file:// url, a
 # drive path (M:\...) or a UNC path (\\server\share). Everything else is
@@ -115,6 +124,8 @@ _BOOL_KEYS = ("close_to_tray", "notifications", "notify_mount",
 _MAX_LINKS = 24
 _LINK_URL_RE = re.compile(
     r"^(https?://\S+|file:///\S+|[a-zA-Z]:[\\/].+|\\\\.+)$")
+if os.name != "nt":                  # Linux: absolute POSIX folders too
+    _LINK_URL_RE = re.compile(r"^(https?://\S+|file:///\S+|/\S.*)$")
 
 
 def _valid_links(value) -> bool:

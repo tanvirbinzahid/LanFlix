@@ -53,23 +53,41 @@ You need [Plex Media Server](https://www.plex.tv/media-server-downloads/) and a 
 ISP server: add it on the **Links** page with **+ Add server** (HTTP or FTP).
 Uninstall from *Settings → Apps*; your `settings.json` and mount links are kept.
 
-## Linux (CLI)
+## Linux (CLI + terminal dashboard)
 
-No GUI yet; the `lanflix` command does the same job on Ubuntu (tested on 22.04, Python 3.10+, no pip packages).
+Everything the Windows app does, from a terminal: Ubuntu 22.04+, Python 3.10+, no pip packages.
 
 ```bash
-sudo apt install fuse3 && curl https://rclone.org/install.sh | sudo bash   # current rclone; apt's is too old
+sudo apt install fuse3 && curl https://rclone.org/install.sh | sudo bash   # apt's rclone is too old
 git clone https://github.com/tanvirbinzahid/LanFlix.git && cd LanFlix
-./lanflix doctor                                        # checks rclone, FUSE, Plex
-./lanflix server add http Flix14 http://172.16.50.14/DHAKA-FLIX-14/
-./lanflix server add ftp Circle ftp://10.16.100.244/ --user me   # password is prompted
-./lanflix link add flix Flix14: ~/media-mount            # first link becomes active
-./lanflix mount --allow-other && ./lanflix status
-./lanflix service install --enable --allow-other         # keep it mounted (systemd --user)
+./lanflix setup                              # wizard: server (HTTP/FTP) → folder → Plex
+./lanflix mount && ./lanflix dashboard       # live dashboard: health, pipeline, libraries, logs
+./lanflix service install --enable           # keep it up: auto-heal + Plex watchdog (systemd --user)
 ```
 
-Plex runs as user `plex`, so enable `user_allow_other` in `/etc/fuse.conf` and use
-`--allow-other`. Settings live in `~/.config/lanflix`. `./lanflix --help` lists everything.
+```
+  ● SYSTEM READY
+    Remote library is mounted and responding.
+
+  ● REMOTE  ──▶  ● RCLONE  ──▶  ● MOUNT  ──▶  ● PLEX  ──▶  ● STREAM
+
+  CPU     █░░░░░░░░░░░  11%      RAM █░░░░░░░░░░░  12%
+  PLEX LIBRARIES                                    RECENT EVENTS
+  Movies                       42  ✓
+  TV                           42  ⚠ 1 missing
+  [m]ount [u]nmount [r]emount  [p]lex start [P]lex restart  [s]can all  [l]ogs  [q]uit
+```
+
+| | |
+|---|---|
+| `status` · `health` · `doctor` | overview, mount verdict, environment check |
+| `server add http\|ftp` · `link add\|use\|edit` | sources and which one is mounted where |
+| `mount` · `unmount` · `remount` | with the same safety rules as Windows |
+| `plex start\|restart\|libraries\|scan\|add\|edit\|remove\|trash` | Plex control and library management |
+| `settings set\|preset` · `quicklinks` · `logs -f` | settings, shortcuts, rclone/Plex/event logs |
+
+Plex runs as user `plex`: add `user_allow_other` to `/etc/fuse.conf` and run
+`./lanflix settings set allow_other true`. `./lanflix --help` lists everything.
 
 ## Develop
 
@@ -92,7 +110,8 @@ launcher (real UI, never touches your mount or Plex) are ready to go.
 ```
 app/            Python backend (rclone, Plex API, servers, health, settings) + Qt bridge
 app/qml/        the UI: one file per page, shared components
-app/cli.py      `lanflix` command line (Linux; stdlib only)
+app/cli*.py     `lanflix` command line; tui.py dashboard; engine.py auto-heal (no Qt)
+app/posix.py    Linux versions of the process/system helpers
 tests/          pytest unit tests + offscreen GUI selftest (0 QML warnings gate)
 tests/linux/    Docker end-to-end test of the CLI (HTTP, FTP, FUSE, fake Plex)
 deploy.ps1      copy code to the live install (dry run by default, backs up)

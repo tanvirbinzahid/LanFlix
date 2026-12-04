@@ -140,6 +140,34 @@ def _on_media_mount(path: str) -> bool:
     return bool(lp) and (lp == mp or lp.startswith(mp + "/"))
 
 
+def _service(action: str) -> dict:
+    """Linux: Plex is the `plexmediaserver` systemd unit (override with
+    $LANFLIX_PLEX_SERVICE). systemd stops it gracefully (SIGTERM + timeout),
+    so the database is never cut off mid-write by this app. Needs root:
+    uses `sudo -n` (never prompts) when not already root."""
+    unit = os.environ.get("LANFLIX_PLEX_SERVICE", "plexmediaserver")
+    cmd = ["systemctl", action, unit]
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        cmd = ["sudo", "-n"] + cmd
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "msg": f"systemctl {action} {unit} failed: {e}"}
+    if r.returncode != 0:
+        err = (r.stderr or "").strip()
+        if "password is required" in err or "a terminal is required" in err:
+            err = f"needs root - run: sudo systemctl {action} {unit}  (or sudo lanflix plex {action})"
+        return {"ok": False, "msg": err or f"systemctl {action} {unit} exited {r.returncode}"}
+    if action == "start":
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if PlexManager.reachable():
+                return {"ok": True, "msg": "Plex started"}
+            time.sleep(1)
+        return {"ok": False, "msg": f"{unit} started but the Plex API is not answering yet"}
+    return {"ok": True, "msg": f"Plex {action}ped" if action == "stop" else f"Plex {action}ed"}
+
+
 class _LookupFailed(Exception):
     """Raised inside a TTLCache fill so a failed lookup is never stored."""
 
@@ -210,6 +238,8 @@ class PlexManager:
             return {"ok": False,
                     "msg": ("Media mount is unhealthy — refusing to start Plex "
                             "against a dead source (library would see empty paths)")}
+        if os.name != "nt":
+            return _service("start")
         if PlexManager.is_running():
             return {"ok": True, "msg": "Already running"}
         try:
@@ -232,6 +262,8 @@ class PlexManager:
         """Stop ONLY our validated Plex processes."""
         if SELFTEST:
             return {"ok": True, "msg": "[selftest] stop suppressed"}
+        if os.name != "nt":
+            return _service("stop")
         targets = PlexManager.own_processes()
         if not targets:
             if PlexManager.processes():

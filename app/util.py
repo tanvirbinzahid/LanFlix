@@ -160,8 +160,6 @@ def processes_named(image_name: str) -> list[dict]:
 
 
 def _processes_named_uncached(image_name: str) -> list[dict]:
-    if os.name != "nt":
-        return _processes_named_posix(image_name)
     try:
         r = subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/FO", "CSV"],
@@ -178,22 +176,6 @@ def _processes_named_uncached(image_name: str) -> list[dict]:
         return result
     except Exception:
         return []
-
-
-def _processes_named_posix(image_name: str) -> list[dict]:
-    """Linux: match /proc/<pid>/comm ("rclone.exe" matches "rclone")."""
-    want = image_name.lower().removesuffix(".exe")[:15]     # comm is truncated to 15
-    out = []
-    for d in os.listdir("/proc"):
-        if not d.isdigit():
-            continue
-        try:
-            with open(f"/proc/{d}/comm", encoding="utf-8", errors="replace") as f:
-                if f.read().strip().lower() == want:
-                    out.append({"pid": int(d), "session": "", "mem": ""})
-        except OSError:
-            continue
-    return out
 
 
 def processes_cmdline(image_name: str, must_contain: tuple[str, ...] = ()) -> list[dict]:
@@ -555,3 +537,23 @@ def disk_stats(path: str = "M:\\", timeout: float = 2.0) -> dict:
     t.start()
     t.join(timeout)
     return box[0] if box else {}
+
+
+# ── Linux: same API, /proc-based implementations (app/posix.py) ───────────
+# Rebinding the module names here reaches every caller: other modules import
+# these names after util.py has finished executing, and util's own helpers
+# look them up at call time. Windows code above is untouched.
+if os.name != "nt":
+    from . import posix as _posix
+
+    _processes_named_uncached = _posix.processes_named  # noqa: F811
+    processes_cmdline = _posix.processes_cmdline  # noqa: F811
+    processes_exe = _posix.processes_exe  # noqa: F811
+    process_start_time = _posix.process_start_time  # noqa: F811
+    terminate_pids = _posix.terminate_pids  # noqa: F811
+    cpu_ticks = _posix.cpu_ticks  # noqa: F811
+    memory_stats = _posix.memory_stats  # noqa: F811
+    uptime_hours = _posix.uptime_hours  # noqa: F811
+
+    def run_ps(script: str, timeout: int = 15, as_json: bool = False):  # noqa: F811
+        return {} if as_json else ""      # no PowerShell on Linux
