@@ -6,6 +6,7 @@
 HTTP (h5ai) and FTP servers, mounted as one folder, kept healthy, served by Plex.
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
+![Ubuntu](https://img.shields.io/badge/Ubuntu-CLI-E95420?logo=ubuntu&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
 ![Qt](https://img.shields.io/badge/PySide6-6.11-41CD52?logo=qt&logoColor=white)
 ![rclone](https://img.shields.io/badge/rclone-mount-3F79AD)
@@ -52,6 +53,24 @@ You need [Plex Media Server](https://www.plex.tv/media-server-downloads/) and a 
 ISP server: add it on the **Links** page with **+ Add server** (HTTP or FTP).
 Uninstall from *Settings → Apps*; your `settings.json` and mount links are kept.
 
+## Linux (CLI)
+
+No GUI yet; the `lanflix` command does the same job on Ubuntu (tested on 22.04, Python 3.10+, no pip packages).
+
+```bash
+sudo apt install fuse3 && curl https://rclone.org/install.sh | sudo bash   # current rclone; apt's is too old
+git clone https://github.com/tanvirbinzahid/LanFlix.git && cd LanFlix
+./lanflix doctor                                        # checks rclone, FUSE, Plex
+./lanflix server add http Flix14 http://172.16.50.14/DHAKA-FLIX-14/
+./lanflix server add ftp Circle ftp://10.16.100.244/ --user me   # password is prompted
+./lanflix link add flix Flix14: ~/media-mount            # first link becomes active
+./lanflix mount --allow-other && ./lanflix status
+./lanflix service install --enable --allow-other         # keep it mounted (systemd --user)
+```
+
+Plex runs as user `plex`, so enable `user_allow_other` in `/etc/fuse.conf` and use
+`--allow-other`. Settings live in `~/.config/lanflix`. `./lanflix --help` lists everything.
+
 ## Develop
 
 ```powershell
@@ -73,7 +92,9 @@ launcher (real UI, never touches your mount or Plex) are ready to go.
 ```
 app/            Python backend (rclone, Plex API, servers, health, settings) + Qt bridge
 app/qml/        the UI: one file per page, shared components
+app/cli.py      `lanflix` command line (Linux; stdlib only)
 tests/          pytest unit tests + offscreen GUI selftest (0 QML warnings gate)
+tests/linux/    Docker end-to-end test of the CLI (HTTP, FTP, FUSE, fake Plex)
 deploy.ps1      copy code to the live install (dry run by default, backs up)
 build-release.ps1  build the distributable folder + zip
 tools/build-installer.ps1  build LANflix-Setup-<ver>.exe (Inno Setup)

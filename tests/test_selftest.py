@@ -4,13 +4,17 @@ The harness loads every QML page against fixtures, clicks through dialogs and
 the setup wizard, writes screenshots to .selftest/ and must report 0 QML
 warnings. It never touches Plex, rclone, settings.json or mount-links.json.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Qt dashboard + bundled PySide6 are Windows-only")
 def test_gui_selftest_passes():
     r = subprocess.run(
         [sys.executable, str(ROOT / "tests" / "selftest.py")],

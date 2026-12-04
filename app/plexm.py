@@ -24,7 +24,8 @@ from .util import (CREATE_NO_WINDOW, TTLCache, processes_exe, processes_named,
 # Last-resort constants (this dev machine's layout). Real callers resolve
 # via detect_plex_exe()/plex_base_url() below (release-plan §1 HIGH rows).
 _PLEX_EXE_FALLBACK = "C:/Program Files/Plex/Plex Media Server/Plex Media Server.exe"
-PLEX_DATA = Path.home() / "AppData/Local/Plex Media Server"
+PLEX_DATA = (Path.home() / "AppData/Local/Plex Media Server" if os.name == "nt"
+             else Path("/var/lib/plexmediaserver/Library/Application Support/Plex Media Server"))
 PLEX_TOKEN_FILE = PLEX_DATA / ".LocalAdminToken"
 PLEX_LOG = PLEX_DATA / "Logs/Plex Media Server.log"
 
@@ -62,10 +63,20 @@ SELFTEST = bool(os.environ.get("PLEXCTRL_SELFTEST"))
 
 
 def _read_token() -> str | None:
+    """$LANFLIX_PLEX_TOKEN, else the local admin token file (Windows), else
+    PlexOnlineToken from Preferences.xml (Linux package layout)."""
+    env = os.environ.get("LANFLIX_PLEX_TOKEN", "").strip()
+    if env:
+        return env
     try:
-        return PLEX_TOKEN_FILE.read_text().strip() if PLEX_TOKEN_FILE.exists() else None
-    except OSError:
+        if PLEX_TOKEN_FILE.exists():
+            return PLEX_TOKEN_FILE.read_text().strip() or None
+        prefs = PLEX_DATA / "Preferences.xml"
+        if os.name != "nt" and prefs.exists():
+            return ET.parse(prefs).getroot().attrib.get("PlexOnlineToken") or None
+    except (OSError, ET.ParseError):
         return None
+    return None
 
 
 def _request(path: str, method: str = "GET", timeout: int = 15) -> dict | None:

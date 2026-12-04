@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from . import links
-from .config import ROOT, load
+from .config import DATA_DIR, ROOT, load
 from .util import (CREATE_NO_WINDOW, TTLCache, count_dir_entries,
                    is_reparse_point, processes_cmdline, processes_named,
                    run_ps, terminate_pids, wait_gone)
@@ -73,8 +73,8 @@ def detect_rclone() -> str:
 # mount-links.json wins at call time (see current_remote/current_mount).
 REMOTE = "DhakaFlixAll:"
 MOUNT = ROOT.parent / "media-mount"   # Plex's expected path (sibling of the app dir)
-RCLONE_LOG = ROOT / "rclone-mount.log"
-CACHE_DIR = ROOT / ".rclone-cache"
+RCLONE_LOG = DATA_DIR / "rclone-mount.log"        # == ROOT on Windows
+CACHE_DIR = DATA_DIR / ".rclone-cache"
 
 SELFTEST = bool(os.environ.get("PLEXCTRL_SELFTEST"))
 

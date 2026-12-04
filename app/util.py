@@ -18,7 +18,9 @@ import ctypes
 from pathlib import Path
 from typing import Callable
 
-CREATE_NO_WINDOW = 0x08000000
+# 0x08000000 on Windows; 0 elsewhere (POSIX subprocess rejects non-zero
+# creationflags), so every call site works unchanged on Linux.
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 # ── PowerShell helper (used sparingly; poll loop avoids it entirely) ──────
@@ -158,6 +160,8 @@ def processes_named(image_name: str) -> list[dict]:
 
 
 def _processes_named_uncached(image_name: str) -> list[dict]:
+    if os.name != "nt":
+        return _processes_named_posix(image_name)
     try:
         r = subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/FO", "CSV"],
@@ -174,6 +178,22 @@ def _processes_named_uncached(image_name: str) -> list[dict]:
         return result
     except Exception:
         return []
+
+
+def _processes_named_posix(image_name: str) -> list[dict]:
+    """Linux: match /proc/<pid>/comm ("rclone.exe" matches "rclone")."""
+    want = image_name.lower().removesuffix(".exe")[:15]     # comm is truncated to 15
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/comm", encoding="utf-8", errors="replace") as f:
+                if f.read().strip().lower() == want:
+                    out.append({"pid": int(d), "session": "", "mem": ""})
+        except OSError:
+            continue
+    return out
 
 
 def processes_cmdline(image_name: str, must_contain: tuple[str, ...] = ()) -> list[dict]:
@@ -326,6 +346,8 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 def is_reparse_point(path: Path) -> bool:
     """True when path exists and is a reparse point (junction/mount point)."""
     try:
+        if os.name != "nt":                 # Linux: a FUSE mount is a mount point
+            return os.path.ismount(str(path))
         st = os.lstat(str(path))
         return bool(st.st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT)
     except (OSError, AttributeError):
@@ -370,8 +392,10 @@ def timed_dir_entries(path: Path, timeout: float = 3.0) -> tuple[int, float]:
 
 
 # ── System stats via ctypes (instant, zero subprocess cost) ───────────────
-_kernel32 = ctypes.windll.kernel32
-_user32 = ctypes.windll.user32
+# Windows-only system calls; None on Linux (the Qt dashboard that uses them
+# is Windows-only, the CLI never calls them).
+_kernel32 = ctypes.windll.kernel32 if os.name == "nt" else None
+_user32 = ctypes.windll.user32 if os.name == "nt" else None
 
 
 class _FILETIME(ctypes.Structure):

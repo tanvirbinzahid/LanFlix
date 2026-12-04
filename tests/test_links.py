@@ -4,6 +4,7 @@ These run in milliseconds and never touch the real mount-links.json:
 LINKS_FILE is pointed at a temp folder for every test.
 """
 import json
+import os
 
 import pytest
 
@@ -24,10 +25,13 @@ def test_missing_file_gives_in_memory_seed(registry):
     assert not registry.exists()          # loading never creates the file
 
 
+MEDIA = r"D:\mnt\media" if os.name == "nt" else "/srv/mnt/media"
+
+
 def test_save_and_reload_roundtrip(registry):
     entries = [
-        {"name": "Plex Media", "remote": "DhakaFlixAll:", "target": r"D:\mnt\media"},
-        {"name": "main", "remote": "DhakaFlix:", "target": r"D:\mnt\media"},
+        {"name": "Plex Media", "remote": "DhakaFlixAll:", "target": MEDIA},
+        {"name": "main", "remote": "DhakaFlix:", "target": MEDIA},
     ]
     assert links.save_registry("Plex Media", entries)["ok"]
     assert json.loads(registry.read_text())["active"] == "Plex Media"
@@ -51,6 +55,7 @@ def test_active_must_exist(registry):
     assert not links.save_registry("ghost", e)["ok"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path rules (Linux: tests/test_cli.py)")
 @pytest.mark.parametrize("target,refused", [
     ("C:\\", True),
     (r"C:\Windows\Temp\m", True),

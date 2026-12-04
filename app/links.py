@@ -24,10 +24,11 @@ import json
 import os
 import re
 import threading
+from pathlib import Path
 
-from .config import ROOT
+from .config import DATA_DIR, ROOT
 
-LINKS_FILE = ROOT / "mount-links.json"
+LINKS_FILE = DATA_DIR / "mount-links.json"
 
 DEFAULT_REMOTE = "DhakaFlixAll:"
 # Plex's expected mountpoint is one level up from the app dir
@@ -35,13 +36,15 @@ DEFAULT_REMOTE = "DhakaFlixAll:"
 # A fresh install that has never saved a mount-links.json must still mount
 # to that path; otherwise the user gets a generic "everything is red" because
 # the auto-heal points at an internal folder Plex never looks at.
-DEFAULT_TARGET = str(ROOT.parent / "media-mount")
+DEFAULT_TARGET = (str(ROOT.parent / "media-mount") if os.name == "nt"
+                  else str(Path.home() / "media-mount"))
 
 # rclone remote syntax:  name:  or  name:/sub/path  (no wildcards/quotes).
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_\- .]+:(?:/[^*?\"<>|]*)?$")
 NAME_RE = re.compile(r"^[A-Za-z0-9_\- ]{1,40}$")
 # Absolute Windows path (drive or UNC) for the mount target.
-TARGET_RE = re.compile(r"^(?:[A-Za-z]:[\\/].+|\\\\.+)$")
+TARGET_RE = (re.compile(r"^(?:[A-Za-z]:[\\/].+|\\\\.+)$") if os.name == "nt"
+             else re.compile(r"^/.+"))           # Linux: absolute POSIX path
 
 _lock = threading.Lock()
 
@@ -82,13 +85,34 @@ def load_links() -> dict:
 
 
 def _save_unlocked(d: dict) -> None:
+    LINKS_FILE.parent.mkdir(parents=True, exist_ok=True)   # fresh Linux install
     tmp = LINKS_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(d, indent=2), encoding="utf-8")
     os.replace(str(tmp), str(LINKS_FILE))
 
 
 def _norm(p: str) -> str:
+    if os.name != "nt":
+        return os.path.normpath(str(p)).rstrip("/") or "/"
     return os.path.normcase(os.path.normpath(str(p).replace("/", "\\"))).rstrip("\\")
+
+
+_POSIX_SYSTEM = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run",
+                 "/sbin", "/snap", "/sys", "/usr", "/var/lib", "/var/log")
+
+
+def _protected_posix(nt: str) -> str | None:
+    if nt == "/":
+        return "Target must not be the filesystem root"
+    app = _norm(str(ROOT))
+    if nt == app or app.startswith(nt + "/"):
+        return "Target must not be the app folder or a folder that contains it"
+    for p in _POSIX_SYSTEM + (str(DATA_DIR),):
+        if nt == p or nt.startswith(p + "/"):
+            return f"Target must not be inside a protected folder ({p})"
+    if nt in (_norm(str(Path.home())), "/home", "/root", "/mnt", "/media", "/srv", "/opt"):
+        return "Target must be a dedicated folder, not a top-level or home folder"
+    return None
 
 
 def protected_reason(target: str) -> str | None:
@@ -101,6 +125,8 @@ def protected_reason(target: str) -> str | None:
     if not t:
         return None
     nt = _norm(t)
+    if os.name != "nt":
+        return _protected_posix(nt)
     if re.fullmatch(r"[a-z]:", nt):
         return "Target must not be a drive root"
     app = _norm(str(ROOT))

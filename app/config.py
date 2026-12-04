@@ -15,6 +15,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent          # install folder (holds app/)
 
+# Where settings.json / mount-links.json / logs live. Windows: next to the app
+# (unchanged). Linux: $LANFLIX_HOME, else $XDG_CONFIG_HOME/lanflix
+# (~/.config/lanflix), so a git checkout or /opt install stays read-only.
+if os.name == "nt":
+    DATA_DIR = ROOT
+else:
+    DATA_DIR = Path(os.environ.get("LANFLIX_HOME")
+                    or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+                    / "lanflix")
+
 # Self-tests redirect settings.json to a temp copy.  The redirect is honored
 # ONLY when a selftest flag is also set, so a stray PLEXCTRL_SETTINGS left in
 # the environment can never silently divert production reads/writes.
@@ -23,7 +33,7 @@ _SANDBOX = bool(os.environ.get("PLEXCTRL_SELFTEST")
 SETTINGS_FILE = (
     Path(os.environ["PLEXCTRL_SETTINGS"])
     if _SANDBOX and os.environ.get("PLEXCTRL_SETTINGS")
-    else ROOT / "settings.json"
+    else DATA_DIR / "settings.json"
 )
 
 DEFAULTS: dict = {
@@ -264,6 +274,7 @@ def save(update: dict) -> dict:
             if k not in DEFAULTS or not _valid_value(k, v):
                 continue
             current[k] = bool(v) if k in _BOOL_KEYS else v
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)   # fresh Linux install
         tmp_fd, tmp_name = tempfile.mkstemp(
             dir=str(SETTINGS_FILE.parent), suffix=".tmp", prefix="settings-")
         try:
