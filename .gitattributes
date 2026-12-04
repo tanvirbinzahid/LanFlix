@@ -7,3 +7,4 @@
 *.exe binary
 *.sh text eol=lf
 lanflix text eol=lf
+android/* text eol=lf

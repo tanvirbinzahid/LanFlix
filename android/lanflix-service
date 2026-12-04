@@ -1,0 +1,19 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# lanflix-service start|stop|restart|status|logs [n]
+# Runs LANflix (mount + auto-heal + Plex) inside the Ubuntu chroot and holds a
+# Termux wakelock so Android does not freeze it.
+set -u
+ROOTFS=${UBUNTU_ROOTFS:-$HOME/ubuntu-rootfs}
+CHROOT=/data/data/com.termux/files/usr/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/system/bin/chroot
+UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ACTION=${1:-status}
+case "$ACTION" in start|restart) command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock ;; esac
+for m in proc sys dev dev/pts; do
+  grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
+done
+grep -q " $ROOTFS/dev/shm " /proc/mounts 2>/dev/null || \
+  su -c "mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'" 2>/dev/null
+su -c "$CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /usr/local/bin/lanflix-svc $ACTION ${2:-40}"
+rc=$?
+[ "$ACTION" = stop ] && command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
+exit $rc

@@ -1,0 +1,9 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# ubuntu-shell — open a root shell inside the Ubuntu chroot (job control on).
+ROOTFS=${UBUNTU_ROOTFS:-$HOME/ubuntu-rootfs}
+CHROOT=/data/data/com.termux/files/usr/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/system/bin/chroot
+UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+for m in proc sys dev dev/pts; do
+  grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
+done
+exec su -c "exec $CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=${TERM:-xterm-256color} LANG=C.UTF-8 /usr/bin/script -qc '/bin/bash -l' /dev/null"

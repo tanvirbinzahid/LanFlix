@@ -72,6 +72,10 @@ DEFAULTS: dict = {
     # Linux only: mount with --allow-other so the 'plex' user can read it
     # (needs user_allow_other in /etc/fuse.conf). Ignored on Windows.
     "allow_other": False,
+    # False = Plex is served by ANOTHER machine (e.g. moved to a Linux box or
+    # phone): this install never starts, stops or restarts a local Plex, so a
+    # second copy with the same server identity can't come up behind it.
+    "plex_local": True,
     "first_run_done": False,     # welcome/setup screen shown until completeSetup() sets this
     # Detection overrides. These three are READ at call time by
     # rclone.detect_rclone() / plexm.detect_plex_exe() / plexm.plex_base_url()
@@ -116,7 +120,7 @@ _RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive
 }
 _BOOL_KEYS = ("close_to_tray", "notifications", "notify_mount",
               "notify_plex", "auto_heal", "plex_trash_guard",
-              "plex_watchdog", "first_run_done", "allow_other")
+              "plex_watchdog", "first_run_done", "allow_other", "plex_local")
 
 # Quick links: [{name, url, icon}] — urls may be http(s), a file:// url, a
 # drive path (M:\...) or a UNC path (\\server\share). Everything else is

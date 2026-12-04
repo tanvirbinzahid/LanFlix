@@ -1,0 +1,21 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# lanflix <command> — run the LANflix CLI inside the Ubuntu chroot with a real
+# terminal (needed for `lanflix dashboard`).     e.g.   ~/lanflix dashboard
+set -u
+ROOTFS=${UBUNTU_ROOTFS:-$HOME/ubuntu-rootfs}
+CHROOT=/data/data/com.termux/files/usr/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/system/bin/chroot
+UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+for m in proc sys dev dev/pts; do
+  grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
+done
+ARGS=""
+for a in "$@"; do ARGS="$ARGS '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"; done
+B64=$(printf 'cd /root; exec /usr/local/bin/lanflix%s\n' "$ARGS" | base64 | tr -d '\n')
+# Decode to a script FILE and run it, so the command's stdin stays the terminal
+# (piping into bash would hand the dashboard a pipe instead of the keyboard).
+RUN="echo $B64 | base64 -d > /root/.lanflix-cmd.sh; exec /bin/bash /root/.lanflix-cmd.sh"
+if [ -t 1 ]; then
+  exec su -c "exec $CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=${TERM:-xterm-256color} LANG=C.UTF-8 /usr/bin/script -qec '/bin/bash -c \"$RUN\"' /dev/null"
+else
+  exec su -c "exec $CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /bin/bash -c '$RUN'"
+fi

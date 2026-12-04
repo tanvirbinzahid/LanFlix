@@ -54,11 +54,20 @@ def processes_named(image_name: str) -> list[dict]:
     out = []
     for pid in _pids():
         try:
-            if _read(f"/proc/{pid}/comm").strip().lower() == want:
+            if (_read(f"/proc/{pid}/comm").strip().lower() == want
+                    and not _zombie(pid)):
                 out.append({"pid": pid, "session": "", "mem": ""})
         except OSError:
             continue
     return out
+
+
+def _zombie(pid: int) -> bool:
+    """An exited-but-unreaped process is not running (state Z/X)."""
+    try:
+        return _read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()[0] in ("Z", "X")
+    except (OSError, IndexError):
+        return False
 
 
 def processes_cmdline(image_name: str, must_contain: tuple[str, ...] = ()) -> list[dict]:

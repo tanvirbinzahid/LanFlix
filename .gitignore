@@ -33,3 +33,6 @@ __pycache__/
 .selftest/
 *.bak-*
 *.tmp
+
+# stray ssh known_hosts written by "UserKnownHostsFile NUL" under git-bash
+NUL

@@ -313,6 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
     w = cmd("watch", m.watch, "auto-heal + Plex watchdog + trash guard (foreground)")
     w.add_argument("--mount", action="store_true", help="mount at start if not mounted")
     w.add_argument("--allow-other", action="store_true")
+    w.add_argument("--plex", action="store_true", help="start Plex once the mount is healthy (no-systemd setups)")
     sv = cmd("service", m.service, "systemd --user service running `lanflix watch --mount`")
     sv.add_argument("action", choices=["install", "uninstall", "status"])
     sv.add_argument("--enable", action="store_true")

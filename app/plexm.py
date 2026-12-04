@@ -60,6 +60,12 @@ def plex_base_url() -> str:
 
 
 SELFTEST = bool(os.environ.get("PLEXCTRL_SELFTEST"))
+_REMOTE_MSG = {"ok": False, "msg": ("Plex runs on another server (setting plex_local is off) — "
+                                    "this machine never starts or stops it")}
+
+
+def _plex_is_local() -> bool:
+    return bool(load().get("plex_local", True))
 
 
 def _read_token() -> str | None:
@@ -140,11 +146,99 @@ def _on_media_mount(path: str) -> bool:
     return bool(lp) and (lp == mp or lp.startswith(mp + "/"))
 
 
+PMS_HOME = Path(os.environ.get("LANFLIX_PMS_HOME", "/usr/lib/plexmediaserver"))
+
+
+def _has_systemd() -> bool:
+    """systemd is PID 1 (false in chroots, most containers and old WSL)."""
+    import shutil
+    return os.path.isdir("/run/systemd/system") and bool(shutil.which("systemctl"))
+
+
+def _pms_pids() -> list[int]:
+    # Uncached: start/stop poll this to see a process appear or vanish, and
+    # processes_named() shares results for a few seconds.
+    from . import posix
+    return [p["pid"] for p in posix.processes_named("Plex Media Server.exe")]
+
+
+def _direct(action: str) -> dict:
+    """Linux without systemd: run the packaged server binary ourselves, as
+    the `plex` user when we are root (same env as the package's unit file).
+    Stop is graceful — SIGTERM, up to 35 s for Plex to close its database —
+    and SIGKILL only as the fallback, mirroring the Windows path."""
+    import signal
+    if action == "restart":
+        r = _direct("stop")
+        return r if not r["ok"] else _direct("start")
+    if action == "stop":
+        pids = _pms_pids()
+        if not pids:
+            return {"ok": True, "msg": "Plex was not running"}
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if wait_gone(lambda: _pms_pids(), timeout=35.0):
+            return {"ok": True, "msg": "Plex stopped"}
+        for pid in _pms_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return {"ok": True, "msg": "Plex stopped (forced after 35 s)"}
+    if _pms_pids():
+        return {"ok": True, "msg": "Already running"}
+    exe = PMS_HOME / "Plex Media Server"
+    if not exe.exists():
+        return {"ok": False, "msg": (f"Plex Media Server is not installed ({exe} missing) — "
+                                     "install the plexmediaserver .deb from plex.tv/media-server-downloads")}
+    env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+           "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": "/var/lib/plexmediaserver",
+           "TMPDIR": "/tmp", "PLEX_MEDIA_SERVER_HOME": str(PMS_HOME),
+           "PLEX_MEDIA_SERVER_MAX_PLUGIN_PROCS": "6",
+           "PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR": str(PLEX_DATA.parent)}
+    kw: dict = {}
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            import pwd
+            pw = pwd.getpwnam(os.environ.get("LANFLIX_PLEX_USER", "plex"))
+            # keep plex's supplementary groups (video; aid_inet on Android,
+            # where only that group may open network sockets)
+            kw = {"user": pw.pw_uid, "group": pw.pw_gid,
+                  "extra_groups": os.getgrouplist(pw.pw_name, pw.pw_gid)}
+            if not PLEX_DATA.parent.is_dir():   # what the unit's ExecStartPre does
+                PLEX_DATA.parent.mkdir(parents=True, exist_ok=True)
+                os.chown(PLEX_DATA.parent, pw.pw_uid, pw.pw_gid)
+        except (KeyError, OSError):
+            pass                                # no plex user: run as root
+    try:
+        # Double-fork through sh: Plex is re-parented to init, which reaps it,
+        # so it never lingers as a zombie of a long-running `lanflix watch`.
+        subprocess.run(["/bin/sh", "-c", '"$0" </dev/null >/dev/null 2>&1 &', str(exe)],
+                       env=env, cwd="/", start_new_session=True, timeout=15, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "msg": f"Failed to launch Plex: {e}"}
+    deadline = time.monotonic() + 90           # small ARM boards start slowly
+    while time.monotonic() < deadline:
+        PlexManager._cache.invalidate()
+        if PlexManager.reachable():
+            return {"ok": True, "msg": "Plex started"}
+        if not _pms_pids():
+            return {"ok": False, "msg": f"Plex exited during startup — see {PLEX_LOG}"}
+        time.sleep(2)
+    return {"ok": False, "msg": "Plex is running but its API is not answering yet"}
+
+
 def _service(action: str) -> dict:
     """Linux: Plex is the `plexmediaserver` systemd unit (override with
     $LANFLIX_PLEX_SERVICE). systemd stops it gracefully (SIGTERM + timeout),
     so the database is never cut off mid-write by this app. Needs root:
-    uses `sudo -n` (never prompts) when not already root."""
+    uses `sudo -n` (never prompts) when not already root. Without systemd
+    (chroot / container) the server binary is managed directly."""
+    if not _has_systemd():
+        return _direct(action)
     unit = os.environ.get("LANFLIX_PLEX_SERVICE", "plexmediaserver")
     cmd = ["systemctl", action, unit]
     if hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -233,6 +327,8 @@ class PlexManager:
     def start() -> dict:
         if SELFTEST:
             return {"ok": True, "msg": "[selftest] start suppressed"}
+        if not _plex_is_local():
+            return _REMOTE_MSG
         from .rclone import RcloneManager
         if not RcloneManager.mount_healthy():
             return {"ok": False,
@@ -262,6 +358,8 @@ class PlexManager:
         """Stop ONLY our validated Plex processes."""
         if SELFTEST:
             return {"ok": True, "msg": "[selftest] stop suppressed"}
+        if not _plex_is_local():
+            return _REMOTE_MSG
         if os.name != "nt":
             return _service("stop")
         targets = PlexManager.own_processes()
@@ -289,6 +387,8 @@ class PlexManager:
     def restart() -> dict:
         if SELFTEST:
             return {"ok": True, "msg": "[selftest] restart suppressed"}
+        if not _plex_is_local():
+            return _REMOTE_MSG
         from .rclone import RcloneManager
         stopped = PlexManager.stop()
         if not stopped.get("ok"):

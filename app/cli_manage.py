@@ -372,6 +372,17 @@ def watch(a) -> int:
             os.environ["LANFLIX_ALLOW_OTHER"] = "1"
         r = RcloneManager.start(timeout=120)
         eng.event(f"startup mount: {r.get('msg')}")
+    if getattr(a, "plex", False):
+        # Start Plex only once the mount answers (start() refuses otherwise),
+        # so the library never sees empty folders.
+        from .plexm import PlexManager
+        for _ in range(60):
+            if RcloneManager.mount_healthy():
+                break
+            time.sleep(2)
+        if not PlexManager.reachable():
+            r = PlexManager.start()
+            eng.event(f"startup Plex: {r.get('msg')}")
     interval = float(config.load().get("poll_interval", 2.5))
     try:
         while True:
@@ -417,6 +428,10 @@ WantedBy=default.target
 def service(a) -> int:
     if os.name == "nt":
         out(BAD, "the service is Linux-only; on Windows the installer handles autostart")
+        return 1
+    if not os.path.isdir("/run/systemd/system"):
+        out(WARN, "no systemd here (chroot / container) — use the bundled supervisor instead:")
+        print(c("    lanflix-svc start | stop | status | logs      (installed by install-linux.sh)", "accent"))
         return 1
     path = _unit_path()
     sc = ["systemctl", "--user"]

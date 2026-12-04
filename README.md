@@ -7,6 +7,7 @@ HTTP (h5ai) and FTP servers, mounted as one folder, kept healthy, served by Plex
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
 ![Ubuntu](https://img.shields.io/badge/Ubuntu-CLI-E95420?logo=ubuntu&logoColor=white)
+![Android](https://img.shields.io/badge/Android-root%20%2B%20Termux-3DDC84?logo=android&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
 ![Qt](https://img.shields.io/badge/PySide6-6.11-41CD52?logo=qt&logoColor=white)
 ![rclone](https://img.shields.io/badge/rclone-mount-3F79AD)
@@ -55,14 +56,15 @@ Uninstall from *Settings → Apps*; your `settings.json` and mount links are kep
 
 ## Linux (CLI + terminal dashboard)
 
-Everything the Windows app does, from a terminal: Ubuntu 22.04+, Python 3.10+, no pip packages.
+Everything the Windows app does, from a terminal. Ubuntu/Debian 22.04+ (x86-64, ARM64, ARMv7).
+One installer pulls **rclone, FUSE and Plex Media Server** for you:
 
 ```bash
-sudo apt install fuse3 && curl https://rclone.org/install.sh | sudo bash   # apt's rclone is too old
 git clone https://github.com/tanvirbinzahid/LanFlix.git && cd LanFlix
-./lanflix setup                              # wizard: server (HTTP/FTP) → folder → Plex
-./lanflix mount && ./lanflix dashboard       # live dashboard: health, pipeline, libraries, logs
-./lanflix service install --enable           # keep it up: auto-heal + Plex watchdog (systemd --user)
+sudo ./install-linux.sh                 # rclone + fuse3 + Plex (verified download) + `lanflix`
+lanflix setup                           # wizard: server (HTTP/FTP) → mount folder → Plex
+lanflix service install --enable        # mount + auto-heal + Plex watchdog, survives reboots
+lanflix dashboard                       # live dashboard: health, pipeline, libraries, logs
 ```
 
 ```
@@ -83,11 +85,57 @@ git clone https://github.com/tanvirbinzahid/LanFlix.git && cd LanFlix
 | `status` · `health` · `doctor` | overview, mount verdict, environment check |
 | `server add http\|ftp` · `link add\|use\|edit` | sources and which one is mounted where |
 | `mount` · `unmount` · `remount` | with the same safety rules as Windows |
-| `plex start\|restart\|libraries\|scan\|add\|edit\|remove\|trash` | Plex control and library management |
+| `plex start\|stop\|restart\|libraries\|scan\|add\|edit\|remove\|open\|trash` | Plex control and library management |
 | `settings set\|preset` · `quicklinks` · `logs -f` | settings, shortcuts, rclone/Plex/event logs |
+| `watch` · `service` · `lanflix-svc` | background self-healing (systemd, or the bundled supervisor without it) |
 
-Plex runs as user `plex`: add `user_allow_other` to `/etc/fuse.conf` and run
-`./lanflix settings set allow_other true`. `./lanflix --help` lists everything.
+`lanflix --help` lists everything. Without systemd (containers, chroots) use
+`lanflix-svc start|stop|status|logs` instead of `lanflix service`.
+
+## Android (rooted phone → 24/7 Plex server)
+
+An old phone makes a silent, low-power Plex server. Needs **root (Magisk)**, an ARM64 phone and
+[Termux](https://f-droid.org/packages/com.termux/) (+ [Termux:Boot](https://f-droid.org/packages/com.termux.boot/)
+for autostart). LANflix runs in an Ubuntu chroot next to Android, so Plex and rclone are the normal Linux builds.
+
+```bash
+pkg install git && git clone https://github.com/tanvirbinzahid/LanFlix.git
+bash LanFlix/android/setup-android.sh   # Ubuntu chroot + rclone + FUSE + Plex + lanflix, all automatic
+~/lanflix setup                          # pick server + folder (use /srv/media-mount)
+~/lanflix-service start                  # mount + auto-heal + Plex, in the background
+~/lanflix dashboard
+```
+
+| Termux command | |
+|---|---|
+| `~/lanflix <cmd>` | any `lanflix` command inside Ubuntu (`~/lanflix dashboard`, `~/lanflix status` …) |
+| `~/lanflix-service start\|stop\|status\|logs` | the background service (holds a wakelock) |
+| `~/ubuntu-shell` | a root shell inside Ubuntu |
+
+Tips: exclude Termux from battery optimisation, open Termux:Boot once so the boot hook runs,
+and give the phone a fixed IP on your router.
+
+## Signing in — what logs in where
+
+| What | How you get in |
+|---|---|
+| **LANflix** | No account. On Linux it runs as your user (`lanflix …`); on Android as root inside the chroot (`~/lanflix …`). |
+| **The phone, remotely** | SSH into Termux: `ssh -p 8022 <user>@<phone-ip>` (key login: put your public key in `~/.ssh/authorized_keys` in Termux; `whoami` shows the user). Then `~/ubuntu-shell` or `~/lanflix …`. |
+| **Plex server** | Open `http://<server-ip>:32400/web` once and **sign in with your Plex account** — this “claims” the server. After that every Plex app (TV, phone, browser) on your account sees it automatically; no extra login. |
+| **ISP media servers** | HTTP servers need nothing. FTP servers with a login: `lanflix server add ftp NAME ADDRESS --user U` asks for the password (stored obscured by rclone, never in plain text). |
+| **Plex API for the CLI** | Automatic: read from Plex's own token file. Override with `LANFLIX_PLEX_TOKEN`. |
+
+### Moving an existing Windows Plex to Linux / Android
+
+Keeps libraries, posters, watch history and the server's identity (no new sign-in), so stop the Windows server for good:
+
+```powershell
+python tools\plex-migrate-windows.py --out E:\plexmig --src-root "M:\PLEX\media-mount" --dst-root /srv/media-mount
+```
+
+Then copy `Metadata/`, `Media/` and the `--out` folder into
+`/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/`, `chown -R plex:plex` it,
+and start Plex (`lanflix plex start`). Library folders on other Windows drives (e.g. `E:\`) are left as they are.
 
 ## Develop
 
@@ -112,6 +160,9 @@ app/            Python backend (rclone, Plex API, servers, health, settings) + Q
 app/qml/        the UI: one file per page, shared components
 app/cli*.py     `lanflix` command line; tui.py dashboard; engine.py auto-heal (no Qt)
 app/posix.py    Linux versions of the process/system helpers
+install-linux.sh   Linux installer (rclone, FUSE, Plex, lanflix); scripts/lanflix-svc.sh no-systemd service
+android/        rooted-phone setup: Ubuntu chroot + Termux commands + boot hook
+tools/plex-migrate-windows.py  move a Windows Plex install to Linux/Android
 tests/          pytest unit tests + offscreen GUI selftest (0 QML warnings gate)
 tests/linux/    Docker end-to-end test of the CLI (HTTP, FTP, FUSE, fake Plex)
 deploy.ps1      copy code to the live install (dry run by default, backs up)

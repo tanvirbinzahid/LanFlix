@@ -1,0 +1,81 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# LANflix on Android — run this in Termux on a ROOTED phone (Magisk).
+#
+#   bash android/setup-android.sh
+#
+# 1. creates an Ubuntu 24.04 chroot in ~/ubuntu-rootfs (or reuses yours)
+# 2. copies LANflix into it (/opt/lanflix) and runs install-linux.sh there,
+#    which pulls rclone, FUSE and Plex Media Server automatically
+# 3. installs Termux commands:  ~/lanflix  ~/lanflix-service  ~/ubuntu-shell
+#    and a Termux:Boot hook so everything starts after a reboot
+# Safe to re-run (updates LANflix, keeps your settings and Plex data).
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+ROOTFS=${UBUNTU_ROOTFS:-$HOME/ubuntu-rootfs}
+P=/data/data/com.termux/files/usr
+say(){ printf '\033[36m==>\033[0m %s\n' "$*"; }
+ok(){  printf '  \033[32m[ok]\033[0m %s\n' "$*"; }
+
+[ -d "$P" ] || { echo "run this inside Termux" >&2; exit 1; }
+su -c true 2>/dev/null || { echo "root (Magisk) is required: su failed" >&2; exit 1; }
+[ "$(uname -m)" = aarch64 ] || { echo "only arm64 phones are supported" >&2; exit 1; }
+CHROOT=$P/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/system/bin/chroot
+UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+in_chroot(){ su -c "$CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /bin/bash -c '$1'"; }
+
+say "Termux packages"
+pkg install -y curl tar coreutils >/dev/null 2>&1 || true
+ok "curl, tar"
+
+if [ ! -x "$ROOTFS/usr/bin/apt-get" ]; then
+  say "Ubuntu 24.04 (arm64) root filesystem"
+  base=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release
+  f=$(curl -fsSL "$base/SHA256SUMS" | grep -o 'ubuntu-base-24\.04[.0-9]*-base-arm64\.tar\.gz' | sort -V | tail -1)
+  sum=$(curl -fsSL "$base/SHA256SUMS" | grep " \*\?$f\$" | cut -d' ' -f1)
+  curl -fL -o "$HOME/$f" "$base/$f"
+  echo "$sum  $HOME/$f" | sha256sum -c --quiet
+  su -c "mkdir -p '$ROOTFS' && tar -xpzf '$HOME/$f' -C '$ROOTFS'"
+  rm -f "$HOME/$f"
+  ok "extracted $f"
+else
+  ok "using existing chroot $ROOTFS"
+fi
+
+say "Mounts, DNS"
+# The rootfs dir is created inside Termux's private home (mode 0700, Termux
+# owner): other chroot users (plex) could not even reach / and exec /bin/sh.
+su -c "chown 0:0 '$ROOTFS' && chmod 755 '$ROOTFS'"
+for m in proc sys dev dev/pts; do
+  grep -q " $ROOTFS/$m " /proc/mounts || su -c "mount -o bind /$m '$ROOTFS/$m'"
+done
+grep -q " $ROOTFS/dev/shm " /proc/mounts || su -c "mkdir -p '$ROOTFS/dev/shm'; mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'"
+dns=$(getprop net.dns1 2>/dev/null); [ -n "$dns" ] || dns=1.1.1.1
+su -c "grep -q nameserver '$ROOTFS/etc/resolv.conf' 2>/dev/null || printf 'nameserver %s\nnameserver 1.1.1.1\n' $dns > '$ROOTFS/etc/resolv.conf'"
+su -c "grep -q localhost '$ROOTFS/etc/hosts' 2>/dev/null || echo '127.0.0.1 localhost' > '$ROOTFS/etc/hosts'"
+# Android: only members of the inet/net_raw groups may open sockets
+in_chroot "getent group aid_inet >/dev/null || { groupadd -g 3003 aid_inet; groupadd -g 3004 aid_net_raw; usermod -a -G aid_inet,aid_net_raw root; usermod -a -G aid_inet _apt 2>/dev/null || true; }"
+ok "proc/sys/dev mounted, DNS $dns"
+
+say "LANflix into the chroot (/opt/lanflix)"
+tar -C "$HERE" --exclude=.git --exclude=.venv --exclude='__pycache__' -cf "$HOME/.lanflix-src.tar" .
+su -c "rm -rf '$ROOTFS/opt/lanflix.new' && mkdir -p '$ROOTFS/opt/lanflix.new' && tar -xf '$HOME/.lanflix-src.tar' -C '$ROOTFS/opt/lanflix.new' && rm -rf '$ROOTFS/opt/lanflix' && mv '$ROOTFS/opt/lanflix.new' '$ROOTFS/opt/lanflix'"
+rm -f "$HOME/.lanflix-src.tar"
+ok "copied"
+
+say "Installing rclone + FUSE + Plex inside Ubuntu (a few minutes)"
+in_chroot "apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y python3 >/dev/null && bash /opt/lanflix/install-linux.sh ${LANFLIX_INSTALL_ARGS:-}"
+
+say "Termux commands"
+for f in lanflix lanflix-service ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done
+mkdir -p "$HOME/.termux/boot"
+install -m 755 "$HERE/android/boot-lanflix.sh" "$HOME/.termux/boot/20-lanflix.sh"
+ok "~/lanflix  ~/lanflix-service  ~/ubuntu-shell  (+ Termux:Boot hook)"
+cat <<EOF
+
+  Done. Next:
+    ~/lanflix setup              pick your media server and folder
+    ~/lanflix-service start      mount + auto-heal + Plex in the background
+    ~/lanflix dashboard          live status
+  Plex Web:  http://<phone-ip>:32400/web   (sign in with your Plex account once)
+  Autostart after reboot needs the Termux:Boot app (F-Droid), opened once.
+EOF
