@@ -41,7 +41,8 @@ ok "python3 $(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])'), fuse
 say "rclone"
 need_rc=1
 if command -v rclone >/dev/null; then
-  v=$(rclone version 2>/dev/null | head -1 | sed -E 's/^rclone v([0-9]+)\.([0-9]+).*/\1 \2/')
+  # no `head`: with pipefail, head closing the pipe early (SIGPIPE) aborted the script
+  v=$(rclone version 2>/dev/null | sed -nE '1s/^rclone v([0-9]+)\.([0-9]+).*/\1 \2/p' || true)
   set -- $v
   if [ "${1:-0}" -gt 1 ] || { [ "${1:-0}" -eq 1 ] && [ "${2:-0}" -ge 60 ]; }; then need_rc=0; fi
 fi
@@ -50,7 +51,7 @@ if [ $need_rc -eq 1 ]; then
   bash /tmp/rclone-install.sh >/dev/null 2>&1 || true      # exits 3 if already current
   rm -f /tmp/rclone-install.sh
 fi
-ok "$(rclone version | head -1)"
+ok "$(rclone version 2>/dev/null | sed -n 1p || true)"
 
 grep -qx 'user_allow_other' /etc/fuse.conf 2>/dev/null || echo user_allow_other >>/etc/fuse.conf
 ok "FUSE: user_allow_other enabled (lets the plex user read the mount)"

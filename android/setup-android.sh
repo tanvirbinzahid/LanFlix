@@ -2,6 +2,7 @@
 # LANflix on Android — run this in Termux on a ROOTED phone (Magisk).
 #
 #   bash android/setup-android.sh
+#   PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex bash android/setup-android.sh   # Plex data on an SD card
 #
 # 1. creates an Ubuntu 24.04 chroot in ~/ubuntu-rootfs (or reuses yours)
 # 2. copies LANflix into it (/opt/lanflix) and runs install-linux.sh there,
@@ -64,6 +65,22 @@ ok "copied"
 
 say "Installing rclone + FUSE + Plex inside Ubuntu (a few minutes)"
 in_chroot "apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y python3 >/dev/null && bash /opt/lanflix/install-linux.sh ${LANFLIX_INSTALL_ARGS:-}"
+
+if [ -n "${PLEX_DATA:-}" ]; then
+  say "Plex data on $PLEX_DATA"
+  printf 'PLEX_DATA=%s\n' "$PLEX_DATA" > "$HOME/.lanflix-android.conf"
+  V="$ROOTFS/var/lib/plexmediaserver"
+  if ! grep -q " $V " /proc/mounts; then
+    # move whatever the package created, then bind the big volume in its place
+    su -c "mkdir -p '$PLEX_DATA' && cp -a '$V/.' '$PLEX_DATA/' 2>/dev/null; mount --bind '$PLEX_DATA' '$V'"
+  fi
+  in_chroot "chown -R plex:plex /var/lib/plexmediaserver"
+  ok "Plex data folder → $PLEX_DATA ($(su -c "df -h '$PLEX_DATA' | tail -1" | awk '{print $4}') free)"
+else
+  for v in /mnt/expand/*; do
+    [ -d "$v" ] && echo "  tip: an adopted SD card is at $v — rerun with PLEX_DATA=$v/lanflix-plex to keep Plex data there"
+  done 2>/dev/null
+fi
 
 say "Termux commands"
 for f in lanflix lanflix-service ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done

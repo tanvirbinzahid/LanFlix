@@ -13,6 +13,13 @@ for m in proc sys dev dev/pts; do
 done
 grep -q " $ROOTFS/dev/shm " /proc/mounts 2>/dev/null || \
   su -c "mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'" 2>/dev/null
+# Optional: keep Plex's data on another volume (e.g. an SD card adopted as
+# internal storage). ~/.lanflix-android.conf:  PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex
+[ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
+if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " /proc/mounts 2>/dev/null; then
+  su -c "mkdir -p '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || \
+    echo "WARNING: could not attach PLEX_DATA=$PLEX_DATA" >&2
+fi
 su -c "$CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /usr/local/bin/lanflix-svc $ACTION ${2:-40}"
 rc=$?
 [ "$ACTION" = stop ] && command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
