@@ -13,6 +13,10 @@ Writes to --out:
 What it does NOT copy (copy these yourself, e.g. with tar): Metadata/, Media/,
 Plug-in Support/Preferences — they are path-independent.
 
+On the target, delete any Preferences.json next to Preferences.xml before the
+first start: Plex 1.43+ prefers the JSON copy, and one created by an earlier
+start carries a NEW server identity that silently replaces the migrated one.
+
 Server identity (MachineIdentifier, Plex account sign-in) is KEPT, so clients
 and watch history carry over — the Windows server must stay off afterwards.
 Windows-only settings (temp folders, NVENC, backup path) are dropped; the

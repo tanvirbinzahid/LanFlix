@@ -134,7 +134,8 @@ python tools\plex-migrate-windows.py --out E:\plexmig --src-root "M:\PLEX\media-
 ```
 
 Then copy `Metadata/`, `Media/` and the `--out` folder into
-`/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/`, `chown -R plex:plex` it,
+`/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/`, **delete any `Preferences.json` there**
+(newer Plex prefers it over `Preferences.xml`, so a fresh one would replace your server identity), `chown -R plex:plex` it,
 and start Plex (`lanflix plex start`). Library folders on other Windows drives (e.g. `E:\`) are left as they are.
 
 ## Develop
