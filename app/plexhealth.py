@@ -136,6 +136,91 @@ def metadata_active(acts: list[dict] | None) -> bool:
                               for a in acts)
 
 
+# ── can Plex still WRITE? ────────────────────────────────────────────────
+# Starting playback creates a play queue and every few seconds saves progress:
+# both are database WRITES. A big metadata refresh / scan can hold the write
+# lock so long that Plex gives up after 10 s and logs this line; the client then
+# shows "An error occurred loading items to play" (seen live 2026-12-06: play
+# queue creation timed out at 40 s 3/3, 0.03 s once the refresh was cancelled).
+# Reads stay fast meanwhile, so the latency probe can't see it.
+_WRITE_BLOCKED = re.compile(rb"Waited over \d+ seconds for a busy database")
+
+
+class LogTail:
+    """New bytes of Plex's log since the previous call (rotation-safe). The
+    first call only positions at the end: old lines are history, not news."""
+
+    def __init__(self, path=None, max_bytes: int = 1 << 20):
+        self.path, self.max_bytes = path, max_bytes
+        self.pos: int | None = None
+        self.ino = None
+
+    def _path(self):
+        if self.path:
+            return self.path
+        from .plexm import PLEX_LOG
+        return PLEX_LOG
+
+    def read_new(self) -> bytes:
+        try:
+            p = self._path()
+            stt = os.stat(p)
+            with open(p, "rb") as f:
+                if self.pos is None:
+                    self.pos, self.ino = stt.st_size, stt.st_ino
+                    return b""
+                if stt.st_ino != self.ino or stt.st_size < self.pos:   # rotated / truncated
+                    self.pos, self.ino = 0, stt.st_ino
+                start = max(self.pos, stt.st_size - self.max_bytes)
+                f.seek(start)
+                data = f.read(stt.st_size - start)
+                self.pos = start + len(data)
+                return data
+        except OSError:
+            return b""
+
+
+def count_write_blocked(data: bytes) -> int:
+    return len(_WRITE_BLOCKED.findall(data))
+
+
+def sessions() -> int | None:
+    """How many people are playing something right now (None = unknown)."""
+    from .plexm import _get
+    r = _get("/status/sessions", timeout=8)
+    if not r or r.get("status") != 200 or not r.get("body"):
+        return None
+    try:
+        return int(ET.fromstring(r["body"]).attrib.get("size", "0"))
+    except (ET.ParseError, ValueError):
+        return None
+
+
+def cancel_refresh() -> dict:
+    """Stop running library refreshes/scans (Plex's own 'cancel' action;
+    individual activities refuse DELETE with 400)."""
+    from .plexm import _request
+    r = _request("/library/sections/all/refresh", "DELETE", timeout=20)
+    ok = bool(r) and r.get("status") in (200, 204)
+    return {"ok": ok, "msg": "cancelled" if ok else f"cancel refused: {(r or {}).get('error', 'no answer')}"}
+
+
+def background_work(acts: list[dict] | None) -> bool:
+    return bool(acts) and any(a["type"] in METADATA_TYPES or a["type"] in SCAN_TYPES
+                              or a["title"] == "Updating Metadata" for a in acts)
+
+
+def in_heavy_hours(spec: str, hour: int) -> bool:
+    """'1-7' = 01:00-06:59; '23-7' wraps midnight; 'any' = always."""
+    if spec == "any":
+        return True
+    try:
+        a, b = (int(x) for x in str(spec).split("-"))
+    except ValueError:
+        a, b = 1, 7
+    return a <= hour < b if a < b else (hour >= a or hour < b)
+
+
 # ── why did it die ───────────────────────────────────────────────────────
 _CAUSE_RE = re.compile(r"(ERROR|CRITICAL|FATAL|Exception|readonly database|"
                        r"database disk image is malformed|Database corruption|"
@@ -144,8 +229,8 @@ _CAUSE_RE = re.compile(r"(ERROR|CRITICAL|FATAL|Exception|readonly database|"
 
 def crash_cause(log_path=None, max_bytes: int = 65536) -> str:
     """Last error-looking line of Plex's own log (trimmed), or ''."""
-    from .plexm import PLEX_DATA
-    path = log_path or (PLEX_DATA / "Logs" / "Plex Media Server.log")
+    from .plexm import PLEX_LOG
+    path = log_path or PLEX_LOG
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)

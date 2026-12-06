@@ -5,7 +5,8 @@ identity, sections (pointing at the mount), counts, prefs (trash guard +
 network tuning), activities, refresh, and library add / edit / remove —
 enough to drive every `lanflix plex` command. Mutating calls are appended to
 /tmp/plex-calls. Test switches: /tmp/fake-slow (seconds to stall database
-requests), /tmp/fake-activities.xml (what Plex is "busy with").
+requests), /tmp/fake-activities.xml (what Plex is "busy with"),
+/tmp/fake-sessions (how many people are watching).
 
 Copied to <dir>/"Plex Media Server" it also plays the Plex PROCESS (its comm
 name is then "Plex Media Serv"), so crash recovery can be tested for real.
@@ -67,6 +68,12 @@ class H(BaseHTTPRequestHandler):
         p, _ = self._req()
         if p is None:
             return
+        if p == "/status/sessions":
+            try:
+                n = int(open("/tmp/fake-sessions").read().strip() or 0)
+            except (OSError, ValueError):
+                n = 0
+            return self._xml(f'<MediaContainer size="{n}"></MediaContainer>')
         if p == "/activities":
             try:
                 return self._xml(open("/tmp/fake-activities.xml").read())
@@ -132,6 +139,9 @@ class H(BaseHTTPRequestHandler):
         p, _ = self._req()
         if p is None:
             return
+        if p.endswith("/refresh"):                  # cancel running refreshes/scans
+            note("cancel " + p)
+            return self._xml("<ok/>")
         k = p.rsplit("/", 1)[-1]
         if STATE["sections"].pop(k, None):
             note(f"remove {k}")

@@ -27,7 +27,7 @@ _PLEX_EXE_FALLBACK = "C:/Program Files/Plex/Plex Media Server/Plex Media Server.
 PLEX_DATA = (Path.home() / "AppData/Local/Plex Media Server" if os.name == "nt"
              else Path("/var/lib/plexmediaserver/Library/Application Support/Plex Media Server"))
 PLEX_TOKEN_FILE = PLEX_DATA / ".LocalAdminToken"
-PLEX_LOG = PLEX_DATA / "Logs/Plex Media Server.log"
+PLEX_LOG = Path(os.environ.get("LANFLIX_PLEX_LOG") or PLEX_DATA / "Logs/Plex Media Server.log")
 
 _plex_cache = TTLCache()
 

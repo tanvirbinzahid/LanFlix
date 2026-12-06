@@ -233,8 +233,19 @@ def plex(a) -> int:
             out(WARN, "this deletes the library section from Plex (not your files). Add --yes.")
             return 1
         return result(PlexManager.remove_library(a.args[0]))
-    if act == "refresh":                        # plex refresh [KEY…] [--metadata]
+    if act == "refresh":                        # plex refresh [KEY…] [--metadata|--pause|--cancel]
         from . import plexhealth as ph
+        if a.pause or a.cancel:
+            r = ph.cancel_refresh()
+            m = ph.refresh_marker()
+            if a.cancel:
+                ph.save_refresh_marker(None)
+            elif m:
+                m.update(paused=True, quiet_since=None)
+                ph.save_refresh_marker(m)
+                print(c(f"  paused: continues {config.load().get('plex_heavy_hours', '1-7')}h when nobody "
+                        "is watching (lanflix settings set plex_heavy_hours any|0-6|1-7|...)", "dim"))
+            return result(r)
         keys = a.args or [lb["key"] for lb in PlexManager.libraries(refresh=True)]
         if not keys:
             out(BAD, "no libraries (Plex not reachable?)")

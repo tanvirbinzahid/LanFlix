@@ -152,6 +152,19 @@ def cmd_doctor(_a) -> int:
             if state in ("busy", "stalled") and acts:
                 print(c("    Busy is normal during scans/artwork downloads; a restart would only lose the "
                         "work. Too many scans? lanflix plex tune", "dim"))
+            tail = ph.LogTail(max_bytes=262144)
+            tail.pos, tail.ino = 0, None                # read the recent end of the log once
+            blocked = ph.count_write_blocked(tail.read_new())
+            out(BAD if blocked else OK,
+                "Plex database writes (playback start, watch progress): "
+                + (f"FAILING - {blocked}x 'busy database' in the recent log; the watcher pauses "
+                   "the background refresh (or: lanflix plex refresh --cancel)" if blocked else "ok"))
+            m = ph.refresh_marker()
+            if m:
+                hours = load().get("plex_heavy_hours", "1-7")
+                out(OK, "metadata/artwork refresh: " + (
+                    f"paused so playback works; continues {hours}h when nobody is watching"
+                    if m.get("paused") else "running (it pauses itself when someone watches)"))
             hours = {"6h": 6, "12h": 12, "24h": 24}.get(str(load().get("plex_scan_interval", "12h")), 12)
             targets = ph.tuning_targets(hours * 3600)
             plan = ph.tuning_plan(ph.read_prefs(set(targets)), targets)
@@ -322,6 +335,9 @@ def build_parser() -> argparse.ArgumentParser:
                                        "add", "edit", "remove", "open", "trash", "protect-trash"])
     px.add_argument("--metadata", action="store_true",
                     help="refresh: re-fetch ALL metadata/artwork (resumed automatically after restarts)")
+    px.add_argument("--pause", action="store_true",
+                    help="refresh: stop the running refresh now, continue it in plex_heavy_hours")
+    px.add_argument("--cancel", action="store_true", help="refresh: stop it and forget it")
     px.add_argument("--apply", action="store_true", help="tune: write the network-friendly settings")
     px.add_argument("args", nargs="*")
     px.add_argument("--name")

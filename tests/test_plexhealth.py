@@ -25,7 +25,8 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(ph, "REFRESH_MARKER", tmp_path / "plex-refresh.json")
     monkeypatch.setattr(eng_mod, "EVENTS_LOG", tmp_path / "events.log")
     monkeypatch.setattr(eng_mod, "load", lambda: {"plex_watchdog": True, "auto_heal": True,
-                                                   "plex_tuning": True, "plex_scan_interval": "12h"})
+                                                   "plex_tuning": True, "plex_scan_interval": "12h",
+                                                   "plex_heavy_hours": "1-7"})
     return tmp_path
 
 
@@ -278,3 +279,101 @@ def test_failed_tuning_is_retried_soon_not_in_6_hours(sandbox):
     e._on_perf({"sample": {"alive": True, "db_ms": 30}, "acts": [], "pressure": {},
                 "tuned": {"ok": True, "msg": "tuned: X 1 -> 0", "changed": {"X": "1 -> 0"}}}, ST, 1400)
     assert "tuned: X" in ev[-1] and "retrying" not in ev[-1]
+
+
+# ── write guard: playback must win over background library work ──
+BLOCKED_LOG = (b"Dec 06, 2026 23:38:17.384 [1] ERROR - Waited over 10 seconds for a busy database; giving up.\n"
+               b"Dec 06, 2026 23:38:17.385 [1] ERROR - Saving activity history aborted with DB exception\n")
+
+
+def test_logtail_only_new_lines_and_rotation(tmp_path):
+    log = tmp_path / "pms.log"
+    log.write_bytes(BLOCKED_LOG * 3)                          # history: not news
+    t = ph.LogTail(log)
+    assert t.read_new() == b""
+    with open(log, "ab") as f:
+        f.write(BLOCKED_LOG)
+    assert ph.count_write_blocked(t.read_new()) == 1
+    assert t.read_new() == b""
+    log.write_bytes(BLOCKED_LOG)                              # rotated: smaller file
+    assert ph.count_write_blocked(t.read_new()) == 1
+
+
+@pytest.mark.parametrize("spec,hour,ok", [("1-7", 0, False), ("1-7", 1, True), ("1-7", 6, True),
+                                          ("1-7", 7, False), ("23-7", 23, True), ("23-7", 3, True),
+                                          ("23-7", 12, False), ("any", 15, True)])
+def test_heavy_hours(spec, hour, ok):
+    assert ph.in_heavy_hours(spec, hour) is ok
+
+
+def _perf(blocked=0, sessions=0, acts_xml=ACTS_XML):
+    return {"sample": {"alive": True, "db_ms": 30}, "acts": ph.parse_activities(acts_xml),
+            "pressure": {}, "tuned": None, "blocked": blocked, "sessions": sessions}
+
+
+def _guard_env(monkeypatch, hour):
+    calls = []
+    monkeypatch.setattr(ph, "cancel_refresh", lambda: calls.append("cancel") or {"ok": True, "msg": "cancelled"})
+    monkeypatch.setattr(ph, "issue_refresh", lambda s, force: calls.append(("refresh", tuple(s), force))
+                        or {"ok": True, "sections": s, "msg": f"refresh started for {len(s)}"})
+    monkeypatch.setattr(eng_mod, "_plex_started_after", lambda t: False)
+    monkeypatch.setattr(eng_mod.time, "localtime", lambda t=None: time.struct_time((2026, 12, 7, hour, 0, 0, 0, 341, 0)))
+    return calls
+
+
+def test_blocked_writes_pause_the_refresh_until_quiet_hours(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=21)
+    ph.save_refresh_marker({"sections": ["1", "9"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, act = make_engine()
+    e._on_perf(_perf(blocked=2), ST, 1000)                    # someone pressed play: writes fail
+    assert calls == ["cancel"] and ph.refresh_marker()["paused"] is True
+    assert "could not save (2x 'busy database'" in ev[-1] and "between 1:00 and 7:00" in ev[-1]
+    assert act == []                                          # never a restart
+    e._on_perf(_perf(blocked=1), ST, 1060)                    # cooldown: no cancel storm
+    assert calls == ["cancel"]
+    e._on_perf(_perf(acts_xml="<MediaContainer/>"), ST, 1200)  # evening, idle: stays paused
+    assert calls == ["cancel"] and ph.refresh_marker()["paused"]
+    calls = _guard_env(monkeypatch, hour=3)
+    e._on_perf(_perf(sessions=1, acts_xml="<MediaContainer/>"), ST, 1300)   # 3 am but watching
+    assert calls == []
+    e._on_perf(_perf(sessions=0, acts_xml="<MediaContainer/>"), ST, 1400)   # 3 am, nobody
+    assert calls == [("refresh", ("1", "9"), True)]
+    m = ph.refresh_marker()
+    assert m and not m["paused"] and "continued the paused" in ev[-1]
+
+
+def test_someone_watching_pauses_a_running_refresh_before_it_fails(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=21)
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    e._on_perf(_perf(blocked=0, sessions=1), ST, 1000)
+    assert calls == ["cancel"] and "1 watching while the metadata/artwork refresh runs" in ev[-1]
+
+
+def test_paused_refresh_not_resumed_by_a_restart_and_not_marked_finished(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=21)
+    monkeypatch.setattr(eng_mod, "_plex_started_after", lambda t: True)
+    old = time.time() - 3 * 3600
+    ph.save_refresh_marker({"sections": ["1"], "requested": old, "issued": old, "quiet_since": old,
+                            "resumes": 0, "paused": True})
+    e, ev, _ = make_engine()
+    e._on_perf(_perf(acts_xml="<MediaContainer/>"), ST, 1000)
+    assert calls == [] and ph.refresh_marker()["paused"]
+
+
+def test_blocked_with_nothing_to_pause_is_only_reported(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=21)
+    e, ev, act = make_engine()
+    e._on_perf(_perf(blocked=3, acts_xml="<MediaContainer/>"), ST, 1000)
+    e._on_perf(_perf(blocked=3, acts_xml="<MediaContainer/>"), ST, 1100)   # rate-limited
+    assert calls == [] and act == []
+    assert sum("no scan or refresh running" in x for x in ev) == 1
+
+
+def test_scan_blocking_writes_is_cancelled_without_a_marker(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=21)
+    e, ev, _ = make_engine()
+    e._on_perf(_perf(blocked=1), ST, 1000)
+    assert calls == ["cancel"] and "scheduled scan simply runs again later" in ev[-1]

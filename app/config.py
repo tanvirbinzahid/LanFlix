@@ -74,6 +74,11 @@ DEFAULTS: dict = {
     # nightly deep analysis that downloads whole files). See plexhealth.py.
     "plex_tuning": True,
     "plex_scan_interval": "12h",
+    # When a paused metadata/artwork refresh may run again (local hours, nobody
+    # watching). A big refresh holds Plex's database for writes, and starting
+    # playback is a write ("An error occurred loading items to play").
+    # "any" = as soon as nobody is watching.
+    "plex_heavy_hours": "1-7",
     # Linux only: mount with --allow-other so the 'plex' user can read it
     # (needs user_allow_other in /etc/fuse.conf). Ignored on Windows.
     "allow_other": False,
@@ -114,6 +119,7 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "buffer_size": {"8M", "16M", "32M", "64M", "128M", "256M"},
     "bwlimit": {"off", "1M", "5M", "10M", "25M", "50M", "100M"},
     "plex_scan_interval": {"6h", "12h", "24h"},
+    "plex_heavy_hours": {"0-6", "1-7", "2-8", "3-9", "23-7", "any"},
 }
 _RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive
     "poll_interval": (0.5, 10),

@@ -150,7 +150,8 @@ Run these inside Ubuntu, or prefix them with `~/` from Termux.
 | `lanflix plex add NAME movie FOLDER…` | new library (types: movie, show, artist, photo) |
 | `lanflix plex edit KEY --add FOLDER --remove FOLDER --name N` | change a library |
 | `lanflix plex start\|stop\|restart` | Plex itself (a stop is respected by the watcher) |
-| `lanflix plex refresh [KEY…] --metadata` | re-fetch all metadata/artwork; resumed automatically if Plex restarts |
+| `lanflix plex refresh [KEY…] --metadata` | re-fetch all metadata/artwork; resumed automatically if Plex restarts, paused while someone watches |
+| `lanflix plex refresh --pause` / `--cancel` | stop it now and continue at night / stop it for good |
 | `lanflix plex tune [--apply]` | show / apply the network-friendly Plex settings |
 | `lanflix local` | local storage Plex can use, e.g. the **phone's own storage at `/mnt/phone`** (read-only) |
 | `lanflix local add "Phone Movies" movie /mnt/phone/Movies` | library from phone files |
@@ -175,6 +176,7 @@ log (`~/lanflix logs events`, also on the dashboard).
 | Plex is slow because it's **busy** (scan, artwork download) | says what it is busy with ("Scanning TV SERIES, Updating Metadata ×2"), and does **not** restart it, because that would only throw the work away |
 | A scan stuck at the same % for 2 h | reports it |
 | Plex settings that hurt a network library | keeps them network-friendly: full scan every 12 h instead of hourly, no "scan on file change" (doesn't work on rclone), no nightly deep analysis (which downloads whole movies), scanner at low priority. Off: `~/lanflix settings set plex_tuning false`; interval: `~/lanflix settings set plex_scan_interval 6h\|12h\|24h` |
+| Starting playback fails ("An error occurred loading items to play") because a refresh or scan holds Plex's database (its log says "busy database"), or someone starts watching during the artwork refresh | pauses the refresh/scan right away, so playback works. The artwork refresh continues between 01:00 and 07:00 when nobody is watching (`~/lanflix settings set plex_heavy_hours any\|0-6\|1-7\|2-8\|3-9\|23-7`) |
 | A metadata/artwork refresh was interrupted by a restart | starts it again, until Plex reports it finished. Start one with `~/lanflix plex refresh --metadata` |
 | The phone is short of memory (thrashing, no swap) | reports it |
 | The watcher itself crashed | `lanflix-service` starts it again (backoff 5 s → 5 min) |
@@ -208,6 +210,7 @@ and Plex data are kept. Updating Ubuntu itself: `~/ubuntu-shell`, then
 | `pkg install` fails / "unable to locate package" | `pkg update`, then retry. |
 | Phone runs out of memory | Big library refreshes on 3–4 GB phones need swap. Add a swap file (needs root): `su -c "dd if=/dev/zero of=/data/lanflix.swap bs=1M count=4096 && chmod 600 /data/lanflix.swap && mkswap /data/lanflix.swap && swapon /data/lanflix.swap"`. Create it in a quiet moment; writing gigabytes at once can stall a busy phone. |
 | `lanflix local` says Plex can't read `/mnt/phone` | `~/lanflix plex restart` (Plex picks up its new permission on restart). |
+| "Playback Error - An error occurred loading items to play" | `~/lanflix doctor` → "Plex database writes: FAILING" means a refresh/scan is blocking them. The watcher pauses it within a minute; to do it right away: `~/lanflix plex refresh --pause` |
 | Plex is slow, but the database is already on internal storage | `~/lanflix doctor` says what Plex is busy with. Scans and artwork downloads slow it down while they run; `~/lanflix plex tune --apply` stops the hourly full rescans. |
 | Plex is slow to open pages (10 s+) | The database is on an SD card: move it to internal storage with `PLEX_DB` (section 2). |
 | "Plex database PLEX_DB=… could not be attached" | The folder in `~/.lanflix-android.conf` is missing or empty. Restore it, or remove the `PLEX_DB=` line to go back to the database on PLEX_DATA. |

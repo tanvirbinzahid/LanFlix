@@ -25,6 +25,12 @@ Headless watcher extras (`lanflix watch`, see plexhealth.py):
                   network-friendly (setting plex_tuning; every 6 h).
   refresh resume  a `lanflix plex refresh --metadata` is re-issued after any
                   Plex restart until Plex reports it finished.
+  write guard     playback needs database WRITES; a big refresh/scan can block
+                  them ("busy database" in Plex's log -> "An error occurred
+                  loading items to play"). When that happens, or someone starts
+                  watching during a metadata refresh, the refresh is cancelled
+                  and continues in plex_heavy_hours (default 01-07) when nobody
+                  is watching.
   pressure        memory thrashing / no swap on a small box is reported.
 Events go to <config>/events.log so `lanflix logs events` and the dashboard
 see what a background `lanflix watch` did.
@@ -64,6 +70,8 @@ TUNE_RETRY_S = (300.0) * _S         # a failed tuning (Plex busy starting up) is
 REFRESH_DONE_QUIET_S = (900.0) * _S
 REFRESH_MAX_AGE_S = (7 * 86400.0) * _S
 PRESSURE_NOTE_S = (1800.0) * _S
+WRITE_GUARD_COOLDOWN_S = (300.0) * _S     # between two cancels
+WRITE_NOTE_S = (1800.0) * _S              # repeat "writes blocked, nothing to pause"
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -112,6 +120,10 @@ class Engine:
         self._pressure = {}
         self._pressure_note: float | None = None
         self._plex_back = False               # Plex came back since last refresh issue
+        from .plexhealth import LogTail
+        self._logtail = LogTail()             # Plex log: "busy database" = writes failing
+        self._guard_next = 0.0
+        self._write_note: float | None = None
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -300,10 +312,13 @@ class Engine:
         from . import plexhealth as ph
         try:
             sample, acts, pres = ph.probe(), ph.activities(), ph.pressure()
+            blocked = ph.count_write_blocked(self._logtail.read_new())
+            watching = ph.sessions()
             tuned = None
             if tune_due:
                 tuned = self._tune()
-            self._perf_result = {"sample": sample, "acts": acts, "pressure": pres, "tuned": tuned}
+            self._perf_result = {"sample": sample, "acts": acts, "pressure": pres, "tuned": tuned,
+                                 "blocked": blocked, "sessions": watching}
         except Exception as e:            # monitoring must never kill the watcher
             self._perf_result = {"sample": {"alive": None, "error": str(e)}, "acts": None,
                                  "pressure": {}, "tuned": None}
@@ -358,7 +373,8 @@ class Engine:
         self._stall_check(state, acts, now)
         if acts is not None:
             self._stuck_scans(acts, now)
-            self._refresh_resume(acts, st)
+            self._write_guard(res, acts, now)
+            self._refresh_resume(acts, st, res.get("sessions"))
         self._pressure_check(now)
 
     def _stall_check(self, state: str, acts, now: float) -> None:
@@ -406,7 +422,40 @@ class Engine:
             if u not in live:
                 del self._scans[u]
 
-    def _refresh_resume(self, acts: list, st: dict) -> None:
+    def _write_guard(self, res: dict, acts: list, now: float) -> None:
+        """Playback must win over background library work (see module doc)."""
+        from . import plexhealth as ph
+        blocked = int(res.get("blocked") or 0)
+        watching = res.get("sessions") or 0
+        m = ph.refresh_marker()
+        refreshing = bool(m) and not m.get("paused") and ph.metadata_active(acts)
+        if blocked:
+            why = (f"Plex could not save ({blocked}x 'busy database' in its log) - starting "
+                   "playback and saving watch progress fail meanwhile")
+        elif watching and refreshing:
+            why = f"{watching} watching while the metadata/artwork refresh runs"
+        else:
+            return
+        if not ph.background_work(acts):
+            if blocked and (self._write_note is None or now - self._write_note >= WRITE_NOTE_S):
+                self._write_note = now
+                self.event(f"{why}, with no scan or refresh running to pause")
+            return
+        if now < self._guard_next:
+            return
+        self._guard_next = now + WRITE_GUARD_COOLDOWN_S
+        busy = ph.summarize(acts)
+        r = ph.cancel_refresh()
+        if m:
+            m.update(paused=True, quiet_since=None, pauses=int(m.get("pauses", 0)) + 1)
+            ph.save_refresh_marker(m)
+        hours = str(load().get("plex_heavy_hours", "1-7"))
+        later = ("it continues when nobody is watching" if hours == "any"
+                 else f"it continues between {hours.replace('-', ':00 and ')}:00 when nobody is watching")
+        self.event(f"{why}. Paused the background work ({busy}): {r['msg']}"
+                   + (f"; {later}" if m else "; a scheduled scan simply runs again later"))
+
+    def _refresh_resume(self, acts: list, st: dict, watching: int | None = None) -> None:
         from . import plexhealth as ph
         m = ph.refresh_marker()
         if not m:
@@ -416,6 +465,17 @@ class Engine:
         if wall - float(m.get("requested", wall)) > REFRESH_MAX_AGE_S:
             ph.save_refresh_marker(None)
             self.event("Metadata refresh: gave up after 7 days")
+            return
+        if m.get("paused"):
+            # wait for the quiet hours and an empty house; a restart changes nothing
+            self._plex_back = False
+            hours = str(load().get("plex_heavy_hours", "1-7"))
+            if (watching == 0 and st["mount"]["healthy"]
+                    and ph.in_heavy_hours(hours, time.localtime(wall).tm_hour)):
+                r = ph.issue_refresh([str(k) for k in m.get("sections", [])], force=True)
+                m.update(paused=False, issued=wall, quiet_since=None)
+                self.event(f"Nobody watching - continued the paused metadata/artwork refresh ({r['msg']})")
+            ph.save_refresh_marker(m)
             return
         restarted = self._plex_back or _plex_started_after(float(m.get("issued", 0)))
         if restarted and st["mount"]["healthy"]:

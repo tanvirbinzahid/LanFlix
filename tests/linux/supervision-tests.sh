@@ -29,7 +29,7 @@ echo "== crash recovery + watcher keep-alive (real processes, timers x0.1)"
 kill "$FP" 2>/dev/null; wait "$FP" 2>/dev/null; sleep 0.5
 mkdir -p "$HOME/pms" && cp /srv/fakeplex.py "$HOME/pms/Plex Media Server" && chmod 755 "$HOME/pms/Plex Media Server"
 echo "$HOME/media-mount/ftp" > /tmp/fakeplex-mount
-export LANFLIX_PMS_HOME=$HOME/pms LANFLIX_TIMER_SCALE=0.1
+export LANFLIX_PMS_HOME=$HOME/pms LANFLIX_TIMER_SCALE=0.1 LANFLIX_PLEX_LOG="$HOME/pms/Logs/Plex Media Server.log"
 plexup() { curl -s -m 2 "http://127.0.0.1:32400/identity?X-Plex-Token=testtoken" | grep -q fake; }
 refreshes() { n=$(grep -c "refresh /library/sections/1/refresh force" /tmp/plex-calls 2>/dev/null); echo "${n:-0}"; }
 recoveries() { evc "Plex is not running - starting it"; }
@@ -55,6 +55,21 @@ waitfor 'grep -q "Plex is slow (database .*busy with: Scanning TV SERIES" "$LANF
 grep -q "Plex hung" "$LANFLIX_HOME/events.log" && no "busy Plex was restarted" || ok "busy Plex is NOT restarted"
 rm -f /tmp/fake-slow /tmp/fake-activities.xml
 waitfor 'grep -q "Plex responsive again" "$LANFLIX_HOME/events.log"' 60 && ok "recovery to fast reported" || no "recovery to fast reported"
+# playback needs DB writes: a refresh holding the write lock must give way
+PLOG="$HOME/pms/Logs"
+mkdir -p "$PLOG"; touch "$PLOG/Plex Media Server.log"
+$L plex refresh 1 --metadata >/dev/null
+cat > /tmp/fake-activities.xml <<'XML'
+<MediaContainer size="1"><Activity uuid="m1" type="library.update.item.metadata" title="Updating Metadata" subtitle="Dune" progress="49"></Activity></MediaContainer>
+XML
+sleep 8
+echo "Dec 06, 2026 23:38:17.384 [1] ERROR - Waited over 10 seconds for a busy database; giving up." >> "$PLOG/Plex Media Server.log"
+waitfor 'grep -q "Paused the background work" "$LANFLIX_HOME/events.log"' 40 && ok "blocked writes (playback error) pause the refresh" || { no "blocked writes pause the refresh"; tail -4 "$LANFLIX_HOME/events.log"; }
+grep -q "cancel /library/sections/all/refresh" /tmp/plex-calls && ok "Plex was told to cancel the refresh" || no "Plex was told to cancel the refresh"
+grep -q '"paused": true' "$LANFLIX_HOME/plex-refresh.json" && ok "refresh kept, marked paused (continues at night)" || no "refresh marked paused"
+$L doctor >/tmp/out; has "doctor: writes failing" "FAILING"; has "doctor: refresh paused" "paused so playback works"
+rm -f /tmp/fake-activities.xml
+$L plex refresh --cancel >/dev/null; [ -f "$LANFLIX_HOME/plex-refresh.json" ] && no "refresh --cancel forgets it" || ok "refresh --cancel forgets it"
 $L plex stop >/dev/null 2>&1
 sleep 12
 pgrep -x "Plex Media Serv" >/dev/null && no "deliberate stop was undone" || ok "deliberate 'plex stop' respected (not restarted)"
@@ -68,6 +83,6 @@ sleep 1
 pgrep -f "lanflix watch|lanflix-svc _loop" >/dev/null && no "stop left a watcher/loop behind" || ok "stop ends loop + watcher"
 pgrep -x "Plex Media Serv" >/dev/null && no "stop left Plex running" || ok "stop also stops Plex"
 echo "-- events written by the watcher:"; sed 's/^/        /' "$LANFLIX_HOME/events.log" | tail -14
-unset LANFLIX_PMS_HOME LANFLIX_TIMER_SCALE
+unset LANFLIX_PMS_HOME LANFLIX_TIMER_SCALE LANFLIX_PLEX_LOG
 python3 /srv/fakeplex.py "$HOME/media-mount/ftp" & FP=$!; sleep 0.5
 $L mount --timeout 40 >/dev/null 2>&1

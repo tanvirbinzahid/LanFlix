@@ -88,7 +88,7 @@ lanflix dashboard                       # live dashboard: health, pipeline, libr
 | `plex start\|stop\|restart\|libraries\|scan\|add\|edit\|remove\|open\|trash` | Plex control and library management |
 | `settings set\|preset` · `quicklinks` · `logs -f` | settings, shortcuts, rclone/Plex/event logs |
 | `watch` · `service` · `lanflix-svc` | background self-healing (systemd, or the bundled supervisor without it): remounts a dead mount, restarts a crashed or hung Plex (never a merely busy one), says what Plex is busy with, keeps Plex's scan settings network-friendly, resumes an interrupted artwork refresh, and restarts itself if it dies |
-| `plex tune [--apply]` · `plex refresh --metadata` | network-friendly Plex settings · full artwork refresh that survives restarts |
+| `plex tune [--apply]` · `plex refresh --metadata` | network-friendly Plex settings · full artwork refresh that survives restarts and gives way to playback (`--pause`, `--cancel`) |
 
 `lanflix --help` lists everything. Without systemd (containers, chroots) use
 `lanflix-svc start|stop|status|logs` instead of `lanflix service`.
