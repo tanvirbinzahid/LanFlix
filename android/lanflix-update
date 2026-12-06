@@ -8,6 +8,8 @@
 set -euo pipefail
 # Whole script inside main(): setup re-installs this very file while it runs.
 main() {
+# ~/.lanflix-android.conf may set LANFLIX_REPO (e.g. an SSH URL for a private repo)
+[ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
 REPO=${LANFLIX_REPO:-https://github.com/tanvirbinzahid/LanFlix.git}
 SRC=${LANFLIX_SRC:-$HOME/LanFlix}
 say(){ printf '\033[36m==>\033[0m %s\n' "$*"; }
@@ -23,14 +25,26 @@ if [ ! -d "$SRC/.git" ]; then
   # first update of a copied (non-git) folder: replace it with a clone
   say "Downloading LANflix from GitHub"
   rm -rf "$SRC.new"
-  git clone -q --depth 1 "$REPO" "$SRC.new"
+  if ! GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "$REPO" "$SRC.new"; then
+    rm -rf "$SRC.new"
+    cat >&2 <<EOF
+  Could not download $REPO
+  If the repository is private, give this phone read access with a deploy key:
+    ssh-keygen -t ed25519 -N "" -f ~/.ssh/lanflix_deploy
+    # GitHub → repo → Settings → Deploy keys → Add (read-only), paste:  cat ~/.ssh/lanflix_deploy.pub
+    printf 'Host github.com\n  IdentityFile ~/.ssh/lanflix_deploy\n' >> ~/.ssh/config
+    echo 'LANFLIX_REPO=git@github.com:tanvirbinzahid/LanFlix.git' >> ~/.lanflix-android.conf
+    ~/lanflix-update
+EOF
+    exit 1
+  fi
   [ -d "$SRC" ] && mv "$SRC" "$SRC.old.$$"
   mv "$SRC.new" "$SRC"
   rm -rf "$SRC.old.$$"
   ok "now a git checkout: $SRC"
 else
   say "Checking GitHub for updates"
-  git -C "$SRC" fetch -q origin
+  GIT_TERMINAL_PROMPT=0 git -C "$SRC" fetch -q origin
   cur=$(git -C "$SRC" rev-parse HEAD)
   new=$(git -C "$SRC" rev-parse '@{u}')
   if [ "$cur" = "$new" ]; then

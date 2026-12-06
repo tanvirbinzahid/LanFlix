@@ -150,6 +150,10 @@ Run these inside Ubuntu, or prefix them with `~/` from Termux.
 ~/lanflix-update                 # pull from GitHub, re-run setup, restart the service
 ```
 
+If the GitHub repository is **private**, the phone needs a read-only *deploy
+key* first (`~/lanflix-update` prints the exact steps when the download is
+refused).
+
 Plex is down for about a minute while the service restarts. Settings, servers
 and Plex data are kept. Updating Ubuntu itself: `~/ubuntu-shell`, then
 `apt update && apt full-upgrade`.
