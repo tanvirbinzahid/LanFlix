@@ -60,6 +60,7 @@ STALL_RESTART_S = (600.0) * _S
 BUSY_NOTE_S = (1800.0) * _S
 STUCK_SCAN_S = (7200.0) * _S
 TUNE_INTERVAL_S = (6 * 3600.0) * _S
+TUNE_RETRY_S = (300.0) * _S         # a failed tuning (Plex busy starting up) is retried soon
 REFRESH_DONE_QUIET_S = (900.0) * _S
 REFRESH_MAX_AGE_S = (7 * 86400.0) * _S
 PRESSURE_NOTE_S = (1800.0) * _S
@@ -326,7 +327,10 @@ class Engine:
         self._pressure = res.get("pressure") or {}
         t = res.get("tuned")
         if t and (t.get("changed") or not t.get("ok")):
-            self.event(f"Plex tuning for a network library: {t.get('msg')}")
+            self.event(f"Plex tuning for a network library: {t.get('msg')}"
+                       + ("" if t.get("ok") else f" - retrying in {int(TUNE_RETRY_S / 60)} min"))
+        if t and not t.get("ok"):
+            self._tune_next = min(self._tune_next, now + TUNE_RETRY_S)
         state = ph.classify(sample)
         if state == "unknown":
             return

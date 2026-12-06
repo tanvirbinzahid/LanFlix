@@ -265,3 +265,16 @@ def test_light_status_skips_library_counts(sandbox, monkeypatch):
     monkeypatch.setattr(e2.health, "diagnostics", lambda: {"state": "ok"})
     e2.status()
     assert calls == [1]
+
+
+def test_failed_tuning_is_retried_soon_not_in_6_hours(sandbox):
+    e, ev, _ = make_engine()
+    e._tune_next = 1000 + eng_mod.TUNE_INTERVAL_S          # as set when the attempt started
+    e._on_perf({"sample": {"alive": True, "db_ms": 30}, "acts": [], "pressure": {},
+                "tuned": {"ok": False, "msg": "Plex refused: Connection error: timed out", "changed": {}}},
+               ST, 1000)
+    assert e._tune_next == 1000 + eng_mod.TUNE_RETRY_S
+    assert "retrying in 5 min" in ev[-1]
+    e._on_perf({"sample": {"alive": True, "db_ms": 30}, "acts": [], "pressure": {},
+                "tuned": {"ok": True, "msg": "tuned: X 1 -> 0", "changed": {"X": "1 -> 0"}}}, ST, 1400)
+    assert "tuned: X" in ev[-1] and "retrying" not in ev[-1]

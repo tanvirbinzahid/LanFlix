@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # lanflix-update — get the latest LANflix from GitHub and re-run the setup.
-# Keeps your settings, rclone servers and Plex data. Plex goes down for about
-# a minute while the service restarts.
+# Keeps your settings, rclone servers and Plex data. Plex keeps serving while
+# setup runs; only the restart at the end (~1 min) takes it down.
 #
 #   ~/lanflix-update            update to the latest version
 #   ~/lanflix-update --check    only show whether an update is available
@@ -62,11 +62,12 @@ fi
 running=0
 # (no `| grep -q`: under pipefail grep's early exit makes the pipeline "fail")
 case "$(sh "$HOME/lanflix-service" status 2>/dev/null)" in *"watcher running"*) running=1 ;; esac
-[ $running -eq 1 ] && { say "Stopping the service"; sh "$HOME/lanflix-service" stop >/dev/null 2>&1 || true; }
+# Setup runs while Plex keeps serving (it only replaces files and checks
+# packages); the restart afterwards is the only downtime (~1 min).
 bash "$SRC/android/setup-android.sh"
 if [ $running -eq 1 ]; then
-  say "Starting the service again"
-  sh "$HOME/lanflix-service" start
+  say "Restarting the service on the new version"
+  sh "$HOME/lanflix-service" restart
 fi
 }
 main "$@"

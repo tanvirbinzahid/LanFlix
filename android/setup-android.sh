@@ -106,6 +106,12 @@ if [ -n "${PLEX_DB:-}" ]; then
   VM=$(printf '%s' "$V" | sed 's/ /\\040/g')
   if ! grep -qF " $VM " /proc/mounts; then
     # first time: copy the database over (Plex must not be running)
+    procs=$(su -c "ps -A -o NAME")   # no `| grep -q` under pipefail (early exit = "not found")
+    case "
+$procs
+" in *"
+Plex Media Serv
+"*) echo "  Plex is running - stop it first (~/lanflix-service stop), then run setup again" >&2; exit 1 ;; esac
     su -c "mkdir -p '$PLEX_DB' '$V' && { [ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] || cp -a '$V/.' '$PLEX_DB/'; } && mount --bind '$PLEX_DB' '$V'"
   fi
   # (double quotes: in_chroot already wraps its command in single quotes)
