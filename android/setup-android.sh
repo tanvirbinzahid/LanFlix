@@ -108,7 +108,8 @@ if [ -n "${PLEX_DB:-}" ]; then
     # first time: copy the database over (Plex must not be running)
     su -c "mkdir -p '$PLEX_DB' '$V' && { [ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] || cp -a '$V/.' '$PLEX_DB/'; } && mount --bind '$PLEX_DB' '$V'"
   fi
-  in_chroot "chown -R plex:plex '/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases'"
+  # (double quotes: in_chroot already wraps its command in single quotes)
+  in_chroot "chown -R plex:plex \"/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases\""
   ok "Plex database → $PLEX_DB"
 fi
 

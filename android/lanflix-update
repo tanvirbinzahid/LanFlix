@@ -60,7 +60,8 @@ fi
 [ "${1:-}" = "--check" ] && return 0
 
 running=0
-sh "$HOME/lanflix-service" status 2>/dev/null | grep -q "watcher running" && running=1
+# (no `| grep -q`: under pipefail grep's early exit makes the pipeline "fail")
+case "$(sh "$HOME/lanflix-service" status 2>/dev/null)" in *"watcher running"*) running=1 ;; esac
 [ $running -eq 1 ] && { say "Stopping the service"; sh "$HOME/lanflix-service" stop >/dev/null 2>&1 || true; }
 bash "$SRC/android/setup-android.sh"
 if [ $running -eq 1 ]; then
