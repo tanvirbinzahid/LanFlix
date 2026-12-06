@@ -34,9 +34,21 @@ if [ $IN_CHROOT -eq 1 ]; then
 fi
 
 say "System packages"
-apt-get -qq update
-apt-get -qq install -y python3 fuse3 curl unzip ca-certificates git >/dev/null
-ok "python3 $(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])'), fuse3, curl"
+PKGS="python3 fuse3 curl unzip ca-certificates git"
+apt-get -qq update || true
+if ! apt-get -qq install -y $PKGS >/dev/null 2>&1 || ! command -v git >/dev/null; then
+  # Old or half-configured Ubuntu (fresh chroot, stale mirrors): bring the
+  # whole system up to date, then try again.
+  warn "package install failed — updating Ubuntu first (a few minutes)"
+  dpkg --configure -a >/dev/null 2>&1 || true
+  apt-get -qq update
+  apt-get -qq -y -o Dpkg::Options::=--force-confold full-upgrade >/dev/null
+  apt-get -qq install -y $PKGS >/dev/null
+fi
+for c in python3 git curl; do
+  command -v $c >/dev/null || { echo "missing after install: $c — run: apt-get update && apt-get install $c" >&2; exit 1; }
+done
+ok "python3 $(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])'), git $(git --version | cut -d' ' -f3), fuse3, curl"
 
 say "rclone"
 need_rc=1

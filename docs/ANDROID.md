@@ -1,0 +1,167 @@
+# LANflix on Android — step by step
+
+Turn a rooted Android phone into a 24/7 Plex server. Plex, rclone and LANflix
+run in **Ubuntu**, which lives in a folder on the phone (a *chroot*) and runs
+next to Android. You talk to it through the **Termux** app, either on the phone
+or over SSH from a PC.
+
+```
+Android ─ Termux app ─┬─ ~/lanflix …        run a LANflix command inside Ubuntu
+                      ├─ ~/ubuntu-shell     open a shell inside Ubuntu
+                      ├─ ~/lanflix-service  background service: mount + auto-heal + Plex
+                      └─ ~/lanflix-update   update LANflix from GitHub
+```
+
+## 1. What you need (one time)
+
+| | |
+|---|---|
+| Phone | ARM64 (any phone from the last ~8 years), **rooted with Magisk** |
+| Storage | ~5 GB for Ubuntu + Plex, plus room for Plex artwork (tens of GB for big libraries) and the stream cache. An SD card *formatted as internal storage* works well for Plex data. |
+| Apps | [Termux](https://f-droid.org/packages/com.termux/) and [Termux:Boot](https://f-droid.org/packages/com.termux.boot/), **both from F-Droid** (the Play Store Termux is outdated and will not work) |
+
+Then on the phone:
+
+1. Open **Termux:Boot** once (that's all it needs, so it can start LANflix after a reboot).
+2. Android Settings → Apps → **Termux** → Battery → **Unrestricted** (otherwise Android kills it).
+3. Give the phone a **fixed IP** on your router (DHCP reservation), so the address never moves.
+
+## 2. Install
+
+Open **Termux** and type:
+
+```bash
+pkg update                 # first time only: refresh Termux's package lists (answer y / Enter)
+pkg install git
+git clone https://github.com/tanvirbinzahid/LanFlix.git
+bash LanFlix/android/setup-android.sh
+```
+
+When Magisk asks whether Termux may use root, tap **Grant** (tick "remember").
+
+The setup takes 5–15 minutes and does everything:
+
+- downloads Ubuntu 24.04 and checks its checksum;
+- updates Ubuntu, installs git, python, rclone, FUSE and Plex Media Server
+  (if a package install fails it updates/upgrades Ubuntu and tries again);
+- installs LANflix and the Termux commands `~/lanflix`, `~/lanflix-service`,
+  `~/lanflix-update`, `~/ubuntu-shell`, plus the boot hook.
+
+It is safe to run again at any time; your settings and Plex data stay.
+
+**Plex data on an SD card** (recommended for big libraries; the card must be
+*formatted as internal storage*):
+
+```bash
+ls /mnt/expand/                                       # shows the card's id, e.g. d9c7498f-…
+PLEX_DATA=/mnt/expand/<id>/lanflix-plex bash LanFlix/android/setup-android.sh
+```
+
+The choice is remembered (`~/.lanflix-android.conf`) for later runs.
+
+## 3. First-time configuration
+
+Still in Termux:
+
+```bash
+~/lanflix setup              # wizard: add your ISP media server, choose the folder → use /srv/media-mount
+~/lanflix-service start      # mount + auto-heal + Plex, in the background
+~/lanflix dashboard          # live status; press q to leave
+```
+
+Then on any device open `http://<phone-ip>:32400/web` and **sign in with your
+Plex account** once. That claims the server, and every Plex app on your account
+sees it from then on. Add libraries in Plex Web, pointing them at folders under
+`/srv/media-mount`, or from the CLI (section 5).
+
+## 4. Everyday use: getting to the CLI
+
+### On the phone
+
+Open **Termux**. You are in Termux's own Linux, **not** Ubuntu yet. Two ways in:
+
+| You type (in Termux) | What happens |
+|---|---|
+| `~/lanflix dashboard` | runs one LANflix command inside Ubuntu, then returns to Termux |
+| `~/ubuntu-shell` | opens a shell **inside Ubuntu**: the prompt becomes `root@localhost:~#` and a list of commands is shown. Type `lanflix …` (no `~/`). `exit` returns to Termux. |
+
+So these two are the same:
+
+```bash
+~/lanflix status                 # from Termux
+~/ubuntu-shell                   # …or enter Ubuntu
+lanflix status                   # inside Ubuntu
+exit                             # back to Termux
+```
+
+### From a PC (SSH)
+
+Termux runs an SSH server on port **8022**.
+
+```bash
+# on the phone, once:  whoami   → your Termux user (e.g. u0_a167)
+#                      passwd   → set a password (or add your PC's key to ~/.ssh/authorized_keys)
+# if SSH stops answering: open Termux and type  sshd
+
+ssh -p 8022 u0_a167@<phone-ip>   # from the PC
+~/lanflix dashboard              # …then exactly as on the phone
+```
+
+### Is it running? Start/stop
+
+```bash
+~/lanflix-service status         # watcher running? mount healthy?
+~/lanflix-service start | stop | restart   # stop also stops Plex and unmounts
+~/lanflix-service logs           # the service log
+```
+
+After a reboot, Termux:Boot starts SSH at once and the service about a minute
+later (it waits for Wi-Fi).
+
+## 5. CLI reference
+
+Run these inside Ubuntu, or prefix them with `~/` from Termux.
+
+| Command | What it does |
+|---|---|
+| `lanflix dashboard` | live view: pipeline, mount latency, CPU/RAM/disk, cache, libraries, events |
+| `lanflix status` · `health` · `doctor` | overview · mount health verdict · checks rclone/FUSE/Plex/config |
+| `lanflix server list` / `server add http NAME URL` / `server add ftp NAME HOST --user U` | ISP media servers |
+| `lanflix link list` / `link edit main --target /srv/media-mount` | which server mounts where |
+| `lanflix mount` · `unmount` · `remount` | the media mount (remount applies new settings) |
+| `lanflix plex libraries` | your Plex libraries, item counts, missing folders |
+| `lanflix plex scan [KEY]` | scan one library, or all |
+| `lanflix plex add NAME movie FOLDER…` | new library (types: movie, show, artist, photo) |
+| `lanflix plex edit KEY --add FOLDER --remove FOLDER --name N` | change a library |
+| `lanflix plex start\|stop\|restart` | Plex itself |
+| `lanflix local` | local storage Plex can use, e.g. the **phone's own storage at `/mnt/phone`** (read-only) |
+| `lanflix local add "Phone Movies" movie /mnt/phone/Movies` | library from phone files |
+| `lanflix local attach KEY /mnt/phone/Movies` | add a phone folder to an existing library |
+| `lanflix cache` | stream cache: mode, size limit, how long files stay, space used |
+| `lanflix cache --size 20G --age 7d` | change it (size 100M–10T, age 5m–365d: `m` `h` `d` `w`), then `lanflix remount` |
+| `lanflix settings show` / `settings presets` / `settings preset balanced` | all settings and cache presets |
+| `lanflix logs -f` · `logs --level error` | follow / filter the log |
+| `lanflix --help` · `lanflix plex --help` | every command and option |
+
+## 6. Updating
+
+```bash
+~/lanflix-update --check         # anything new?
+~/lanflix-update                 # pull from GitHub, re-run setup, restart the service
+```
+
+Plex is down for about a minute while the service restarts. Settings, servers
+and Plex data are kept. Updating Ubuntu itself: `~/ubuntu-shell`, then
+`apt update && apt full-upgrade`.
+
+## 7. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `ssh: connection refused` | Open Termux on the phone and type `sshd`. If the phone's IP changed, reserve one on the router. |
+| Plex apps can't find the server | `~/lanflix-service status`; if stopped: `~/lanflix-service start`. Then `~/lanflix plex libraries`. |
+| Everything stops after a while | Termux is being killed: battery → Unrestricted, and keep `~/lanflix-service` running (it holds a wakelock). |
+| `pkg install` fails / "unable to locate package" | `pkg update`, then retry. |
+| Phone runs out of memory | Big library refreshes on 3–4 GB phones need swap. Add a swap file (needs root): `su -c "dd if=/dev/zero of=/data/lanflix.swap bs=1M count=4096 && chmod 600 /data/lanflix.swap && mkswap /data/lanflix.swap && swapon /data/lanflix.swap"`. Create it in a quiet moment; writing gigabytes at once can stall a busy phone. |
+| `lanflix local` says Plex can't read `/mnt/phone` | `~/lanflix plex restart` (Plex picks up its new permission on restart). |
+| Mount unhealthy | `~/lanflix health`, then `~/lanflix remount`. The service also heals it by itself. |

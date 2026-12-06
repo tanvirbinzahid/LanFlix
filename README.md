@@ -99,18 +99,23 @@ An old phone makes a silent, low-power Plex server. Needs **root (Magisk)**, an 
 for autostart). LANflix runs in an Ubuntu chroot next to Android, so Plex and rclone are the normal Linux builds.
 
 ```bash
-pkg install git && git clone https://github.com/tanvirbinzahid/LanFlix.git
-bash LanFlix/android/setup-android.sh   # Ubuntu chroot + rclone + FUSE + Plex + lanflix, all automatic
+pkg update && pkg install git            # in Termux (first time: refresh package lists)
+git clone https://github.com/tanvirbinzahid/LanFlix.git
+bash LanFlix/android/setup-android.sh    # Ubuntu chroot + git + rclone + FUSE + Plex + lanflix, all automatic
 ~/lanflix setup                          # pick server + folder (use /srv/media-mount)
 ~/lanflix-service start                  # mount + auto-heal + Plex, in the background
 ~/lanflix dashboard
 ```
 
+**Full walkthrough: [docs/ANDROID.md](docs/ANDROID.md)**: from installing Termux, to getting
+into Ubuntu, to every CLI command, updating and troubleshooting.
+
 | Termux command | |
 |---|---|
 | `~/lanflix <cmd>` | any `lanflix` command inside Ubuntu (`~/lanflix dashboard`, `~/lanflix status` …) |
-| `~/lanflix-service start\|stop\|status\|logs` | the background service (holds a wakelock) |
-| `~/ubuntu-shell` | a root shell inside Ubuntu |
+| `~/ubuntu-shell` | a root shell inside Ubuntu (shows the commands; type `lanflix …`, `exit` to leave) |
+| `~/lanflix-service start\|stop\|restart\|status\|logs` | the background service (holds a wakelock) |
+| `~/lanflix-update [--check]` | update LANflix from GitHub (re-runs setup, keeps settings and Plex data) |
 
 Tips: exclude Termux from battery optimisation, open Termux:Boot once so the boot hook runs,
 and give the phone a fixed IP on your router.

@@ -1,0 +1,57 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# lanflix-update — get the latest LANflix from GitHub and re-run the setup.
+# Keeps your settings, rclone servers and Plex data. Plex goes down for about
+# a minute while the service restarts.
+#
+#   ~/lanflix-update            update to the latest version
+#   ~/lanflix-update --check    only show whether an update is available
+set -euo pipefail
+# Whole script inside main(): setup re-installs this very file while it runs.
+main() {
+REPO=${LANFLIX_REPO:-https://github.com/tanvirbinzahid/LanFlix.git}
+SRC=${LANFLIX_SRC:-$HOME/LanFlix}
+say(){ printf '\033[36m==>\033[0m %s\n' "$*"; }
+ok(){  printf '  \033[32m[ok]\033[0m %s\n' "$*"; }
+
+if ! command -v git >/dev/null; then
+  say "Installing git (updating Termux packages first if needed)"
+  pkg install -y git >/dev/null 2>&1 || { yes | pkg update -y -o Dpkg::Options::=--force-confnew >/dev/null 2>&1 || true; pkg install -y git >/dev/null 2>&1; }
+  command -v git >/dev/null || { echo "git could not be installed — run: pkg update && pkg install git" >&2; exit 1; }
+fi
+
+if [ ! -d "$SRC/.git" ]; then
+  # first update of a copied (non-git) folder: replace it with a clone
+  say "Downloading LANflix from GitHub"
+  rm -rf "$SRC.new"
+  git clone -q --depth 1 "$REPO" "$SRC.new"
+  [ -d "$SRC" ] && mv "$SRC" "$SRC.old.$$"
+  mv "$SRC.new" "$SRC"
+  rm -rf "$SRC.old.$$"
+  ok "now a git checkout: $SRC"
+else
+  say "Checking GitHub for updates"
+  git -C "$SRC" fetch -q origin
+  cur=$(git -C "$SRC" rev-parse HEAD)
+  new=$(git -C "$SRC" rev-parse '@{u}')
+  if [ "$cur" = "$new" ]; then
+    ok "already up to date ($(git -C "$SRC" log -1 --format='%h %s' | cut -c1-70))"
+    [ "${1:-}" = "--force" ] || return 0
+  else
+    git -C "$SRC" --no-pager log --oneline "$cur..$new" | sed 's/^/    /'
+    [ "${1:-}" = "--check" ] && return 0
+    git -C "$SRC" reset -q --hard "$new"        # local edits in the checkout are discarded
+    ok "updated to $(git -C "$SRC" log -1 --format='%h')"
+  fi
+fi
+[ "${1:-}" = "--check" ] && return 0
+
+running=0
+sh "$HOME/lanflix-service" status 2>/dev/null | grep -q "watcher running" && running=1
+[ $running -eq 1 ] && { say "Stopping the service"; sh "$HOME/lanflix-service" stop >/dev/null 2>&1 || true; }
+bash "$SRC/android/setup-android.sh"
+if [ $running -eq 1 ]; then
+  say "Starting the service again"
+  sh "$HOME/lanflix-service" start
+fi
+}
+main "$@"

@@ -7,7 +7,7 @@
 # 1. creates an Ubuntu 24.04 chroot in ~/ubuntu-rootfs (or reuses yours)
 # 2. copies LANflix into it (/opt/lanflix) and runs install-linux.sh there,
 #    which pulls rclone, FUSE and Plex Media Server automatically
-# 3. installs Termux commands:  ~/lanflix  ~/lanflix-service  ~/ubuntu-shell
+# 3. installs Termux commands:  ~/lanflix  ~/lanflix-service  ~/lanflix-update  ~/ubuntu-shell
 #    and a Termux:Boot hook so everything starts after a reboot
 # Safe to re-run (updates LANflix, keeps your settings and Plex data).
 set -euo pipefail
@@ -24,9 +24,20 @@ CHROOT=$P/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/system/bin/chroot
 UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 in_chroot(){ su -c "$CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /bin/bash -c '$1'"; }
 
+# Settings from an earlier run (e.g. PLEX_DATA on an SD card) survive re-runs.
+[ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
+
 say "Termux packages"
-pkg install -y curl tar coreutils >/dev/null 2>&1 || true
-ok "curl, tar"
+# A fresh Termux has stale package lists (installs fail with 404/"unable to
+# locate"): on any failure, update Termux first, then try once more.
+tpkgs="git curl tar coreutils openssh"
+if ! pkg install -y $tpkgs >/dev/null 2>&1 || ! command -v git >/dev/null; then
+  echo "  updating Termux packages first (one time, a few minutes)…"
+  yes | pkg update -y -o Dpkg::Options::=--force-confnew >/dev/null 2>&1 || true
+  pkg install -y $tpkgs >/dev/null 2>&1 || true
+fi
+command -v git >/dev/null || { echo "git could not be installed in Termux — run: pkg update && pkg install git" >&2; exit 1; }
+ok "git $(git --version | cut -d' ' -f3), curl, tar, openssh"
 
 if [ ! -x "$ROOTFS/usr/bin/apt-get" ]; then
   say "Ubuntu 24.04 (arm64) root filesystem"
@@ -82,11 +93,14 @@ else
   done 2>/dev/null
 fi
 
+# Entering Ubuntu (~/ubuntu-shell) prints the LANflix commands.
+su -c "cp '$HERE/android/ubuntu-motd.sh' '$ROOTFS/etc/profile.d/lanflix.sh' && chmod 644 '$ROOTFS/etc/profile.d/lanflix.sh'"
+
 say "Termux commands"
-for f in lanflix lanflix-service ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done
+for f in lanflix lanflix-service lanflix-update ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done
 mkdir -p "$HOME/.termux/boot"
 install -m 755 "$HERE/android/boot-lanflix.sh" "$HOME/.termux/boot/20-lanflix.sh"
-ok "~/lanflix  ~/lanflix-service  ~/ubuntu-shell  (+ Termux:Boot hook)"
+ok "~/lanflix  ~/lanflix-service  ~/lanflix-update  ~/ubuntu-shell  (+ Termux:Boot hook)"
 cat <<EOF
 
   Done. Next:
@@ -95,6 +109,8 @@ cat <<EOF
     ~/lanflix dashboard          live status
     ~/lanflix local              phone storage (/mnt/phone) for Plex libraries
     ~/lanflix cache --size 20G --age 7d   stream cache limits
+    ~/lanflix-update             get the latest LANflix from GitHub
+  Full guide: docs/ANDROID.md
   Plex Web:  http://<phone-ip>:32400/web   (sign in with your Plex account once)
   Autostart after reboot needs the Termux:Boot app (F-Droid), opened once.
 EOF
