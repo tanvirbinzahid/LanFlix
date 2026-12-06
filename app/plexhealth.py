@@ -1,0 +1,335 @@
+"""Plex health intelligence: how fast Plex really answers, what it is busy
+with, why it crashed, and which server settings hurt a library that lives on
+a network mount. Used by the engine (auto-heal) and the CLI (doctor, plex
+tune / refresh). Pure helpers + small JSON/marker files; no threads here.
+
+Why latency and not just "is it up": on 2026-12-07 Plex answered /identity in
+2 ms while the home screen took 9 s — an hourly full rescan of a 25k-item
+network library held the database the whole time. Up/down checks can't see
+that, and restarting a busy Plex only throws its work away.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import xml.etree.ElementTree as ET  # input is only the LOCAL Plex API (as in plexm.py); expat
+#                                    doesn't resolve external entities
+
+from .config import DATA_DIR
+
+STOP_MARKER = DATA_DIR / "plex.user-stopped"
+REFRESH_MARKER = DATA_DIR / "plex-refresh.json"
+
+# Latency classes for a cheap database-backed request (/library/sections).
+FAST_MS = 1500
+STALLED_MS = 10000
+
+# Activity types that mean "Plex is downloading/updating metadata (artwork)".
+METADATA_TYPES = ("library.update.item.metadata", "library.refresh.items",
+                  "provider.subscriptions.process")
+SCAN_TYPES = ("library.update.section",)
+
+
+# ── user-stop marker ─────────────────────────────────────────────────────
+def mark_user_stop(stopped: bool) -> None:
+    """A person stopped Plex on purpose: crash recovery must leave it down."""
+    try:
+        if stopped:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            STOP_MARKER.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+        elif STOP_MARKER.exists():
+            STOP_MARKER.unlink()
+    except OSError:
+        pass
+
+
+def user_stopped() -> bool:
+    return STOP_MARKER.exists()
+
+
+# ── probes ───────────────────────────────────────────────────────────────
+def probe() -> dict:
+    """{'alive', 'identity_ms', 'db_ms', 'error'}: /identity needs no database
+    (answers even while a scan holds it); /library/sections is a small
+    database read, so its latency is what a person browsing feels."""
+    from .plexm import _get
+    res = {"alive": False, "identity_ms": None, "db_ms": None, "error": ""}
+    t0 = time.monotonic()
+    r = _get("/identity", timeout=5)
+    if r and r.get("error") == "no token":
+        res["alive"] = None                 # can't tell (no admin token) — never "down"
+        res["error"] = "no token"
+        return res
+    if not r or r.get("status") != 200:
+        res["error"] = (r or {}).get("error", "no response") if r else "no response"
+        return res
+    res["alive"] = True
+    res["identity_ms"] = int((time.monotonic() - t0) * 1000)
+    t0 = time.monotonic()
+    r = _get("/library/sections", timeout=int(STALLED_MS / 1000) + 10)
+    ms = int((time.monotonic() - t0) * 1000)
+    if r and r.get("status") == 200:
+        res["db_ms"] = ms
+    elif r and r.get("status") in (401, 403):
+        res["alive"] = None                 # token problem, not a slow server
+        res["error"] = "unauthorized"
+    else:
+        res["db_ms"] = None
+        res["error"] = (r or {}).get("error", "database request failed")
+    return res
+
+
+def classify(sample: dict) -> str:
+    """unknown | down | stalled | busy | fast"""
+    if sample.get("alive") is None:
+        return "unknown"
+    if not sample.get("alive"):
+        return "down"
+    ms = sample.get("db_ms")
+    if ms is None or ms >= STALLED_MS:
+        return "stalled"
+    return "busy" if ms >= FAST_MS else "fast"
+
+
+def parse_activities(xml_text: str) -> list[dict]:
+    out = []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return out
+    for a in root.iter("Activity"):
+        ctx = a.find("Context")
+        try:
+            prog = int(a.attrib.get("progress", "-1"))
+        except ValueError:
+            prog = -1
+        out.append({"uuid": a.attrib.get("uuid", ""), "type": a.attrib.get("type", ""),
+                    "title": a.attrib.get("title", ""), "subtitle": a.attrib.get("subtitle", ""),
+                    "progress": prog,
+                    "section": ctx.attrib.get("librarySectionID") if ctx is not None else None})
+    return out
+
+
+def activities() -> list[dict] | None:
+    """Running Plex background work; None when it can't be read."""
+    from .plexm import _get
+    r = _get("/activities", timeout=8)
+    if not r or r.get("status") != 200 or not r.get("body"):
+        return None
+    return parse_activities(r["body"])
+
+
+def summarize(acts: list[dict] | None) -> str:
+    """'Scanning TV SERIES, Updating Metadata ×2' (what Plex is busy with)."""
+    if not acts:
+        return "nothing running"
+    counts: dict[str, int] = {}
+    for a in acts:
+        counts[a["title"] or a["type"]] = counts.get(a["title"] or a["type"], 0) + 1
+    return ", ".join(t if n == 1 else f"{t} ×{n}" for t, n in counts.items())
+
+
+def metadata_active(acts: list[dict] | None) -> bool:
+    return bool(acts) and any(a["type"] in METADATA_TYPES or a["title"] == "Updating Metadata"
+                              for a in acts)
+
+
+# ── why did it die ───────────────────────────────────────────────────────
+_CAUSE_RE = re.compile(r"(ERROR|CRITICAL|FATAL|Exception|readonly database|"
+                       r"database disk image is malformed|Database corruption|"
+                       r"No space left|Permission denied|Address already in use)", re.I)
+
+
+def crash_cause(log_path=None, max_bytes: int = 65536) -> str:
+    """Last error-looking line of Plex's own log (trimmed), or ''."""
+    from .plexm import PLEX_DATA
+    path = log_path or (PLEX_DATA / "Logs" / "Plex Media Server.log")
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - max_bytes))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for ln in reversed(lines):
+        if _CAUSE_RE.search(ln) and "EventSourceClient" not in ln and "QueryParser" not in ln:
+            ln = re.sub(r"^\w{3} \d\d, \d{4} [\d:.]+ \[\d+\] ", "", ln.strip())
+            return ln[:160]
+    return ""
+
+
+# ── tuning for libraries on a network mount ──────────────────────────────
+def tuning_targets(scan_interval_s: int) -> dict[str, str]:
+    """Plex settings that make a network-mounted library behave.
+
+    ScheduledLibraryUpdateInterval  a full scan of a big remote library takes
+        hours; hourly scans overlap and hold the database (pages took 9 s).
+    FSEventLibrary*                 file-change notifications don't exist on
+        an rclone mount; enabling them only adds partial scans.
+    ButlerTaskDeepMediaAnalysis     reads WHOLE files over the network every
+        night (downloads entire movies, churns the stream cache).
+    ButlerTaskRefreshLibraries      another full rescan every night (default off).
+    ScannerLowPriority              scans yield to playback/browsing.
+    """
+    return {"ScheduledLibraryUpdateInterval": str(int(scan_interval_s)),
+            "FSEventLibraryUpdatesEnabled": "0",
+            "FSEventLibraryPartialScanEnabled": "0",
+            "ButlerTaskDeepMediaAnalysis": "0",
+            "ButlerTaskRefreshLibraries": "0",
+            "ScannerLowPriority": "1"}
+
+
+def read_prefs(ids) -> dict[str, dict]:
+    """{id: {'value', 'enum'}} for the given preference ids (others ignored)."""
+    from .plexm import _get
+    r = _get("/:/prefs", timeout=10)
+    if not r or r.get("status") != 200 or not r.get("body"):
+        return {}
+    out = {}
+    try:
+        for s in ET.fromstring(r["body"]).iter("Setting"):
+            pid = s.attrib.get("id")
+            if pid in ids:
+                enum = s.attrib.get("enumValues", "")
+                out[pid] = {"value": s.attrib.get("value"),
+                            "enum": [e.split(":", 1)[0] for e in enum.split("|")] if enum else []}
+    except ET.ParseError:
+        return {}
+    return out
+
+
+def tuning_plan(current: dict[str, dict], targets: dict[str, str]) -> dict[str, str]:
+    """Only settings this Plex knows, whose value differs, and (for menus)
+    whose target is one of the allowed values."""
+    plan = {}
+    for k, want in targets.items():
+        cur = current.get(k)
+        if cur is None or str(cur.get("value")) == want:
+            continue
+        if cur.get("enum") and want not in cur["enum"]:
+            continue
+        plan[k] = want
+    return plan
+
+
+def apply_tuning(targets: dict[str, str]) -> dict:
+    """Write the differing tuning settings, read them back. Never touches
+    anything outside tuning_targets()."""
+    import urllib.parse
+
+    from .plexm import _request
+    cur = read_prefs(set(targets))
+    if not cur:
+        return {"ok": False, "msg": "could not read Plex preferences", "changed": {}}
+    plan = tuning_plan(cur, targets)
+    if not plan:
+        return {"ok": True, "msg": "already tuned", "changed": {}}
+    r = _request("/:/prefs?" + urllib.parse.urlencode(plan), method="PUT")
+    if not r or r.get("status") != 200:
+        return {"ok": False, "msg": f"Plex refused: {(r or {}).get('error', '?')}", "changed": {}}
+    after = read_prefs(set(plan))
+    done = {k: f"{cur[k]['value']} -> {v}" for k, v in plan.items()
+            if str((after.get(k) or {}).get("value")) == v}
+    missed = sorted(set(plan) - set(done))
+    return {"ok": not missed, "changed": done,
+            "msg": ("tuned: " + ", ".join(f"{k} {v}" for k, v in done.items())
+                    + (f"; NOT applied: {', '.join(missed)}" if missed else ""))}
+
+
+def libraries_on_mount() -> bool:
+    from .plexm import PlexManager, _on_media_mount
+    return any(_on_media_mount(p) for lb in PlexManager.libraries() for p in lb.get("paths", []))
+
+
+# ── metadata refresh that survives restarts ──────────────────────────────
+def refresh_marker() -> dict | None:
+    try:
+        return json.loads(REFRESH_MARKER.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_refresh_marker(m: dict | None) -> None:
+    try:
+        if m is None:
+            if REFRESH_MARKER.exists():
+                REFRESH_MARKER.unlink()
+            return
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = REFRESH_MARKER.with_suffix(".tmp")
+        tmp.write_text(json.dumps(m), encoding="utf-8")
+        os.replace(tmp, REFRESH_MARKER)
+    except OSError:
+        pass
+
+
+def issue_refresh(sections: list[str], force: bool) -> dict:
+    from .plexm import _get
+    ok = []
+    for k in sections:
+        r = _get(f"/library/sections/{k}/refresh" + ("?force=1" if force else ""), timeout=15)
+        if r and r.get("status") in (200, 202):
+            ok.append(k)
+    return {"ok": len(ok) == len(sections) and bool(ok), "sections": ok,
+            "msg": f"refresh{' (all metadata)' if force else ''} started for {len(ok)}/{len(sections)} libraries"}
+
+
+def start_metadata_refresh(sections: list[str]) -> dict:
+    """Refresh all metadata (re-fetch artwork) and remember it, so the engine
+    re-issues it if Plex restarts before it finishes."""
+    r = issue_refresh(sections, force=True)
+    if r["sections"]:
+        now = time.time()
+        save_refresh_marker({"sections": r["sections"], "requested": now,
+                             "issued": now, "quiet_since": None, "resumes": 0})
+    return r
+
+
+# ── system pressure (Linux) ──────────────────────────────────────────────
+def _psi(kind: str) -> dict:
+    try:
+        with open(f"/proc/pressure/{kind}") as f:
+            out = {}
+            for ln in f:
+                parts = ln.split()
+                vals = dict(p.split("=") for p in parts[1:] if "=" in p)
+                out[parts[0]] = float(vals.get("avg60", 0))
+            return out
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
+def pressure() -> dict:
+    """{'cpu','memory','io': {'some','full'} avg60 %, 'mem_avail_mb', 'swap_total_mb',
+    'swap_used_mb'} — empty on systems without /proc (Windows)."""
+    if os.name == "nt" or not os.path.exists("/proc/meminfo"):
+        return {}
+    info = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                k, v = ln.split(":", 1)
+                info[k] = int(v.split()[0]) // 1024
+    except (OSError, ValueError):
+        pass
+    return {"cpu": _psi("cpu"), "memory": _psi("memory"), "io": _psi("io"),
+            "mem_total_mb": info.get("MemTotal"), "mem_avail_mb": info.get("MemAvailable"),
+            "swap_total_mb": info.get("SwapTotal"),
+            "swap_used_mb": (info.get("SwapTotal", 0) - info.get("SwapFree", 0)) if "SwapTotal" in info else None}
+
+
+def pressure_problem(p: dict) -> str:
+    """Plain-language problem, or '' when the box is fine."""
+    if not p:
+        return ""
+    mem_full = (p.get("memory") or {}).get("full", 0)
+    avail, total = p.get("mem_avail_mb"), p.get("mem_total_mb")
+    if mem_full >= 10:
+        return f"memory thrashing ({mem_full:.0f}% of the last minute stalled on memory)"
+    if avail is not None and total and avail < max(150, total * 0.04):
+        return f"memory almost full ({avail} MB available)"
+    if total and total < 4096 and not p.get("swap_total_mb"):
+        return "no swap on a low-memory machine (big library refreshes can get processes killed)"
+    return ""

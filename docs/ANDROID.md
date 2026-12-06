@@ -149,7 +149,9 @@ Run these inside Ubuntu, or prefix them with `~/` from Termux.
 | `lanflix plex scan [KEY]` | scan one library, or all |
 | `lanflix plex add NAME movie FOLDER…` | new library (types: movie, show, artist, photo) |
 | `lanflix plex edit KEY --add FOLDER --remove FOLDER --name N` | change a library |
-| `lanflix plex start\|stop\|restart` | Plex itself |
+| `lanflix plex start\|stop\|restart` | Plex itself (a stop is respected by the watcher) |
+| `lanflix plex refresh [KEY…] --metadata` | re-fetch all metadata/artwork; resumed automatically if Plex restarts |
+| `lanflix plex tune [--apply]` | show / apply the network-friendly Plex settings |
 | `lanflix local` | local storage Plex can use, e.g. the **phone's own storage at `/mnt/phone`** (read-only) |
 | `lanflix local add "Phone Movies" movie /mnt/phone/Movies` | library from phone files |
 | `lanflix local attach KEY /mnt/phone/Movies` | add a phone folder to an existing library |
@@ -158,6 +160,28 @@ Run these inside Ubuntu, or prefix them with `~/` from Termux.
 | `lanflix settings show` / `settings presets` / `settings preset balanced` | all settings and cache presets |
 | `lanflix logs -f` · `logs --level error` | follow / filter the log |
 | `lanflix --help` · `lanflix plex --help` | every command and option |
+
+### What the background service does by itself
+
+`~/lanflix-service start` runs a watcher that checks the server all the time
+and fixes what can safely be fixed. Everything it does is written to the event
+log (`~/lanflix logs events`, also on the dashboard).
+
+| It notices | It does |
+|---|---|
+| The media mount died | remounts it (cooldown, at most 3 tries, then asks for help) |
+| Plex crashed (process gone) | starts it again after ~1 min, backing off 30 s → 10 min if it keeps dying, and logs **why** (the last error from Plex's own log) |
+| Plex is up but its API is silent, or its database stalls with **nothing** running for 10 min | treats it as hung and restarts it |
+| Plex is slow because it's **busy** (scan, artwork download) | says what it is busy with ("Scanning TV SERIES, Updating Metadata ×2"), and does **not** restart it, because that would only throw the work away |
+| A scan stuck at the same % for 2 h | reports it |
+| Plex settings that hurt a network library | keeps them network-friendly: full scan every 12 h instead of hourly, no "scan on file change" (doesn't work on rclone), no nightly deep analysis (which downloads whole movies), scanner at low priority. Off: `~/lanflix settings set plex_tuning false`; interval: `~/lanflix settings set plex_scan_interval 6h\|12h\|24h` |
+| A metadata/artwork refresh was interrupted by a restart | starts it again, until Plex reports it finished. Start one with `~/lanflix plex refresh --metadata` |
+| The phone is short of memory (thrashing, no swap) | reports it |
+| The watcher itself crashed | `lanflix-service` starts it again (backoff 5 s → 5 min) |
+
+If **you** stop Plex (`~/lanflix plex stop`), it stays stopped until `~/lanflix plex start`.
+Check everything at once with `~/lanflix doctor`: Plex responsiveness, what it's
+busy with, tuning, memory and swap.
 
 ## 6. Updating
 
@@ -184,6 +208,7 @@ and Plex data are kept. Updating Ubuntu itself: `~/ubuntu-shell`, then
 | `pkg install` fails / "unable to locate package" | `pkg update`, then retry. |
 | Phone runs out of memory | Big library refreshes on 3–4 GB phones need swap. Add a swap file (needs root): `su -c "dd if=/dev/zero of=/data/lanflix.swap bs=1M count=4096 && chmod 600 /data/lanflix.swap && mkswap /data/lanflix.swap && swapon /data/lanflix.swap"`. Create it in a quiet moment; writing gigabytes at once can stall a busy phone. |
 | `lanflix local` says Plex can't read `/mnt/phone` | `~/lanflix plex restart` (Plex picks up its new permission on restart). |
+| Plex is slow, but the database is already on internal storage | `~/lanflix doctor` says what Plex is busy with. Scans and artwork downloads slow it down while they run; `~/lanflix plex tune --apply` stops the hourly full rescans. |
 | Plex is slow to open pages (10 s+) | The database is on an SD card: move it to internal storage with `PLEX_DB` (section 2). |
 | "Plex database PLEX_DB=… could not be attached" | The folder in `~/.lanflix-android.conf` is missing or empty. Restore it, or remove the `PLEX_DB=` line to go back to the database on PLEX_DATA. |
 | Mount unhealthy | `~/lanflix health`, then `~/lanflix remount`. The service also heals it by itself. |

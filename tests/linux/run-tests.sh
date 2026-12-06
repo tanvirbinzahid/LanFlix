@@ -12,7 +12,7 @@ has(){ grep -q -- "$2" /tmp/out && ok "$1" || { no "$1"; sed 's/^/        /' /tm
 waitfor(){ for _ in $(seq 1 "$2"); do eval "$1" && return 0; sleep 1; done; return 1; }
 
 echo "== environment: $(python3 --version), $(rclone version | head -1)"
-python3 /srv/fakeplex.py $HOME/media-mount/ftp & sleep 0.3
+python3 /srv/fakeplex.py $HOME/media-mount/ftp & FP=$!; sleep 0.3
 python3 /srv/ftpd.py >/tmp/ftpd.log 2>&1 &
 (cd /srv/media && python3 -m http.server 8080 --bind 127.0.0.1 >/tmp/http.log 2>&1 &)
 sleep 1.5
@@ -72,6 +72,8 @@ waitfor 'ls ~/media-mount/ftp 2>/dev/null | grep -q Movies' 60 && ok "auto-heal 
 kill $W; wait $W 2>/dev/null
 $L logs events >/tmp/out; has "logs events shows the heal" "Auto-heal"
 
+. /kit/supervision-tests.sh
+
 echo "== settings, quick links, logs"
 chk "settings set poll_interval 5" $L settings set poll_interval 5
 chkfail "settings rejects an invalid value" $L settings set vfs_cache_mode turbo
@@ -97,8 +99,10 @@ chkfail "mount over existing files refused" $L mount
 [ -f ~/media-mount/web/precious.txt ] && ok "existing file untouched" || no "existing file untouched"
 
 echo "== service"
-chk "service install writes unit" $L service install --allow-other
-grep -q "ExecStart=.*watch --mount --allow-other" ~/.config/systemd/user/lanflix.service && ok "unit runs the watcher" || no "unit runs the watcher"
+# no systemd in this container: the CLI must point to the bundled supervisor
+$L service install --allow-other >/tmp/out 2>&1 && no "service install without systemd should refuse" || ok "service install refuses without systemd"
+has "…and points to lanflix-svc" "lanflix-svc start"
+python3 -c "import sys; sys.path.insert(0,'/app'); from app.cli_manage import unit_text; t=unit_text(True); assert 'watch --mount --allow-other' in t and 'Restart=on-failure' in t" && ok "systemd unit text runs the watcher" || no "systemd unit text runs the watcher"
 echo "== dashboard snapshot (dashboard --once)"; cat /tmp/dash-once.txt
 echo "== $F failure(s)"
 exit $F

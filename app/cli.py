@@ -137,12 +137,43 @@ def cmd_doctor(_a) -> int:
     problems += bool(why)
     if act["remote"].split(":")[0] not in RcloneManager.list_remotes():
         out(WARN, f"remote '{act['remote']}' is not configured — lanflix server add …")
+    from . import plexhealth as ph
     if PlexManager.reachable():
         out(OK, f"Plex reachable at {plex_base_url()}")
         if not _read_token():
             out(WARN, "no Plex token — set LANFLIX_PLEX_TOKEN for library commands")
+        else:
+            smp = ph.probe()
+            state = ph.classify(smp)
+            acts = ph.activities()
+            busy = ph.summarize(acts) if acts is not None else "unknown"
+            out({"fast": OK, "busy": WARN, "stalled": BAD}.get(state, WARN),
+                f"Plex responsiveness: {state} (database {smp.get('db_ms')} ms) — running: {busy}")
+            if state in ("busy", "stalled") and acts:
+                print(c("    Busy is normal during scans/artwork downloads; a restart would only lose the "
+                        "work. Too many scans? lanflix plex tune", "dim"))
+            hours = {"6h": 6, "12h": 12, "24h": 24}.get(str(load().get("plex_scan_interval", "12h")), 12)
+            targets = ph.tuning_targets(hours * 3600)
+            plan = ph.tuning_plan(ph.read_prefs(set(targets)), targets)
+            if plan and ph.libraries_on_mount():
+                out(WARN, f"Plex settings not tuned for a network library ({', '.join(plan)}) — "
+                          "lanflix plex tune --apply")
+            elif not plan:
+                out(OK, "Plex settings tuned for a network library")
     else:
         out(WARN, f"Plex not reachable at {plex_base_url()}")
+        cause = ph.crash_cause()
+        if cause:
+            print(c(f"    last Plex error: {cause}", "dim"))
+    if ph.user_stopped():
+        out(WARN, "Plex was stopped on purpose — the watcher will not restart it (lanflix plex start)")
+    pr = ph.pressure()
+    if pr:
+        prob = ph.pressure_problem(pr)
+        out(WARN if prob else OK,
+            prob or f"memory: {pr.get('mem_avail_mb')} MB available of {pr.get('mem_total_mb')} MB, "
+                    f"swap {pr.get('swap_used_mb')}/{pr.get('swap_total_mb')} MB, "
+                    f"disk wait {(pr.get('io') or {}).get('some', 0):.0f}%")
     if os.name != "nt" and shutil.which("systemctl"):
         r = subprocess.run(["systemctl", "--user", "is-system-running"],
                            capture_output=True, text=True, timeout=10)
@@ -285,9 +316,13 @@ def build_parser() -> argparse.ArgumentParser:
     cmd("unmount", m.unmount, "unmount the active link")
     cmd("remount", m.remount, "unmount + mount (applies new settings)").add_argument("--timeout", type=int, default=60)
 
-    px = cmd("plex", m.plex, "Plex: start/stop/restart, libraries, scan, add/edit/remove, open, trash")
-    px.add_argument("action", choices=["start", "stop", "restart", "libraries", "scan", "add", "edit",
-                                       "remove", "open", "trash", "protect-trash"])
+    px = cmd("plex", m.plex, "Plex: start/stop/restart, libraries, scan, refresh, tune, add/edit/remove, "
+                             "open, trash")
+    px.add_argument("action", choices=["start", "stop", "restart", "libraries", "scan", "refresh", "tune",
+                                       "add", "edit", "remove", "open", "trash", "protect-trash"])
+    px.add_argument("--metadata", action="store_true",
+                    help="refresh: re-fetch ALL metadata/artwork (resumed automatically after restarts)")
+    px.add_argument("--apply", action="store_true", help="tune: write the network-friendly settings")
     px.add_argument("args", nargs="*")
     px.add_argument("--name")
     px.add_argument("--add", action="append")

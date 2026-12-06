@@ -334,6 +334,8 @@ class PlexManager:
             return {"ok": False,
                     "msg": ("Media mount is unhealthy — refusing to start Plex "
                             "against a dead source (library would see empty paths)")}
+        from .plexhealth import mark_user_stop
+        mark_user_stop(False)
         if os.name != "nt":
             return _service("start")
         if PlexManager.is_running():
@@ -354,12 +356,19 @@ class PlexManager:
             return {"ok": False, "msg": f"Failed to launch Plex: {e}"}
 
     @staticmethod
-    def stop() -> dict:
-        """Stop ONLY our validated Plex processes."""
+    def stop(intent: bool = True) -> dict:
+        """Stop ONLY our validated Plex processes.
+
+        intent=True (a person asked for it) leaves a marker so the watchdog's
+        crash recovery doesn't start Plex again behind their back; restart()
+        passes False. start() clears the marker."""
         if SELFTEST:
             return {"ok": True, "msg": "[selftest] stop suppressed"}
         if not _plex_is_local():
             return _REMOTE_MSG
+        if intent:
+            from .plexhealth import mark_user_stop
+            mark_user_stop(True)
         if os.name != "nt":
             return _service("stop")
         targets = PlexManager.own_processes()
@@ -390,7 +399,7 @@ class PlexManager:
         if not _plex_is_local():
             return _REMOTE_MSG
         from .rclone import RcloneManager
-        stopped = PlexManager.stop()
+        stopped = PlexManager.stop(intent=False)
         if not stopped.get("ok"):
             return stopped
         if not RcloneManager.mount_healthy():

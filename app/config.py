@@ -69,6 +69,11 @@ DEFAULTS: dict = {
     # answering (seen 2026-10-22: ~17 h wedged, process "Responding", HTTP
     # refused, so the dashboard and every client reported Plex offline).
     "plex_watchdog": True,
+    # Linux/Android headless watcher: keep Plex settings friendly to a library on
+    # a network mount (scan every plex_scan_interval, no file-change scans, no
+    # nightly deep analysis that downloads whole files). See plexhealth.py.
+    "plex_tuning": True,
+    "plex_scan_interval": "12h",
     # Linux only: mount with --allow-other so the 'plex' user can read it
     # (needs user_allow_other in /etc/fuse.conf). Ignored on Windows.
     "allow_other": False,
@@ -108,6 +113,7 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "vfs_cache_mode": {"off", "minimal", "writes", "full"},
     "buffer_size": {"8M", "16M", "32M", "64M", "128M", "256M"},
     "bwlimit": {"off", "1M", "5M", "10M", "25M", "50M", "100M"},
+    "plex_scan_interval": {"6h", "12h", "24h"},
 }
 _RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive
     "poll_interval": (0.5, 10),
@@ -118,7 +124,8 @@ _RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive
 }
 _BOOL_KEYS = ("close_to_tray", "notifications", "notify_mount",
               "notify_plex", "auto_heal", "plex_trash_guard",
-              "plex_watchdog", "first_run_done", "allow_other", "plex_local")
+              "plex_watchdog", "first_run_done", "allow_other", "plex_local",
+              "plex_tuning")
 
 # Quick links: [{name, url, icon}] — urls may be http(s), a file:// url, a
 # drive path (M:\...) or a UNC path (\\server\share). Everything else is

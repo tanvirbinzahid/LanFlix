@@ -233,6 +233,21 @@ def plex(a) -> int:
             out(WARN, "this deletes the library section from Plex (not your files). Add --yes.")
             return 1
         return result(PlexManager.remove_library(a.args[0]))
+    if act == "refresh":                        # plex refresh [KEY…] [--metadata]
+        from . import plexhealth as ph
+        keys = a.args or [lb["key"] for lb in PlexManager.libraries(refresh=True)]
+        if not keys:
+            out(BAD, "no libraries (Plex not reachable?)")
+            return 1
+        if a.metadata:
+            r = ph.start_metadata_refresh([str(k) for k in keys])
+            if r["sections"]:
+                print(c("  remembered: if Plex restarts before it finishes, `lanflix watch` starts it again",
+                        "dim"))
+            return result(r)
+        return result(ph.issue_refresh([str(k) for k in keys], force=False))
+    if act == "tune":                           # plex tune [--apply]
+        return _plex_tune(apply=a.apply)
     if act == "open":
         base = plex_base_url().rstrip("/")
         mid = PlexManager.machine_id()
@@ -472,6 +487,32 @@ def _active_target():
     return current_mount()
 
 
+def _plex_tune(apply: bool) -> int:
+    from . import plexhealth as ph
+    s = config.load()
+    hours = {"6h": 6, "12h": 12, "24h": 24}.get(str(s.get("plex_scan_interval", "12h")), 12)
+    targets = ph.tuning_targets(hours * 3600)
+    cur = ph.read_prefs(set(targets))
+    if not cur:
+        out(BAD, "could not read Plex preferences (Plex not reachable, or no token)")
+        return 1
+    plan = ph.tuning_plan(cur, targets)
+    rows = [[k, str((cur.get(k) or {}).get("value", "—")), targets[k],
+             c("change", "warn") if k in plan else c("✓", "ok")] for k in targets]
+    table(rows, ["PLEX SETTING", "NOW", "NETWORK-FRIENDLY", ""])
+    on_mount = ph.libraries_on_mount()
+    print(c(f"\n  libraries on the media mount: {'yes' if on_mount else 'no'}   "
+            f"auto-tuning by the watcher: {'on' if s.get('plex_tuning', True) else 'off'} "
+            "(lanflix settings set plex_tuning false|true; plex_scan_interval 6h|12h|24h)", "dim"))
+    if not plan:
+        out(OK, "Plex is already tuned for a network library")
+        return 0
+    if not apply:
+        print(c("  apply now:  lanflix plex tune --apply", "accent"))
+        return 0
+    return result(ph.apply_tuning(targets))
+
+
 # ── settings (Settings page) ────────────────────────────────────────────
 def _coerce(key: str, raw: str):
     d = config.DEFAULTS.get(key)
@@ -599,7 +640,7 @@ def watch(a) -> int:
     watchdog and trash guard forever. What the systemd service runs."""
     from .engine import Engine
     from .rclone import RcloneManager
-    eng = Engine(heal=True, on_event=print)
+    eng = Engine(heal=True, on_event=print, manage_plex=bool(getattr(a, "plex", False)), light=True)
     eng.event(f"watch started (pid {os.getpid()})")
     if a.mount and not RcloneManager.mount_healthy():
         if a.allow_other:

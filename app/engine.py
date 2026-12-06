@@ -11,6 +11,21 @@ Policies mirror bridge.py exactly:
                 300 s, max 3 attempts (reset after 15 min healthy).
   trash guard   once Plex answers, turn OFF autoEmptyTrash (setting
                 plex_trash_guard), so an outage can never commit mass removals.
+
+Headless watcher extras (`lanflix watch`, see plexhealth.py):
+  crash recovery  with --plex: Plex's process gone (not stopped by a person)
+                  -> start it again after 2 checks; backoff 30 s .. 10 min;
+                  the cause is read from Plex's own log.
+  responsiveness  every 60 s time a database-backed request: fast / busy /
+                  stalled, and say WHAT Plex is busy with. Busy is never
+                  "fixed" by a restart (it would only lose the work); stalled
+                  with nothing running for 10 min is a hang -> restart.
+  stuck scans     a scan at the same progress for 2 h is reported.
+  tuning guard    libraries on the media mount -> keep Plex's scan settings
+                  network-friendly (setting plex_tuning; every 6 h).
+  refresh resume  a `lanflix plex refresh --metadata` is re-issued after any
+                  Plex restart until Plex reports it finished.
+  pressure        memory thrashing / no swap on a small box is reported.
 Events go to <config>/events.log so `lanflix logs events` and the dashboard
 see what a background `lanflix watch` did.
 """
@@ -26,12 +41,28 @@ from .config import DATA_DIR, load
 from .health import HealthModel
 from .util import cpu_percent_between, cpu_ticks, disk_stats, memory_stats, uptime_hours
 
+# Tests only: LANFLIX_TIMER_SCALE=0.1 runs every timer 10x faster.
+try:
+    _S = max(0.001, float(os.environ.get("LANFLIX_TIMER_SCALE", "1")))
+except ValueError:
+    _S = 1.0
+
 HEAL_COOLDOWN_S = 120.0
 HEAL_MAX_ATTEMPTS = 3
 HEAL_STABLE_RESET_S = 600.0
-PLEX_WD_INTERVAL_S = 30.0
-PLEX_WD_COOLDOWN_S = 300.0
+PLEX_WD_INTERVAL_S = (30.0) * _S
+PLEX_WD_COOLDOWN_S = (300.0) * _S
 PLEX_WD_MAX_ATTEMPTS = 3
+CRASH_BACKOFF_S = tuple(x * _S for x in (30.0, 60.0, 120.0, 300.0, 600.0))
+CRASH_RESET_S = (1800.0) * _S
+PERF_INTERVAL_S = (60.0) * _S
+STALL_RESTART_S = (600.0) * _S
+BUSY_NOTE_S = (1800.0) * _S
+STUCK_SCAN_S = (7200.0) * _S
+TUNE_INTERVAL_S = (6 * 3600.0) * _S
+REFRESH_DONE_QUIET_S = (900.0) * _S
+REFRESH_MAX_AGE_S = (7 * 86400.0) * _S
+PRESSURE_NOTE_S = (1800.0) * _S
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -47,10 +78,13 @@ def log_event(msg: str) -> str:
 
 
 class Engine:
-    def __init__(self, heal: bool = True, on_event=None):
+    def __init__(self, heal: bool = True, on_event=None, manage_plex: bool = False,
+                 light: bool = False):
         self.health = HealthModel()
         self.heal = heal
         self.on_event = on_event
+        self.manage_plex = manage_plex      # this watcher owns Plex's lifecycle (--plex)
+        self.light = light                  # headless: skip per-library counts each tick
         self.history = {k: collections.deque(maxlen=120) for k in ("cpu", "ram", "mount")}
         self._cpu_prev = cpu_ticks()
         self._lock = threading.Lock()
@@ -64,6 +98,19 @@ class Engine:
         self._wd = {"misses": 0, "down_since": 0.0, "attempts": 0, "last": 0.0, "next": 0.0}
         self._trash_done = False
         self._prev = {}
+        # crash recovery
+        self._crash = {"misses": 0, "attempts": 0, "next": 0.0, "up_since": None}
+        # responsiveness / tuning / resume (results come from a worker thread)
+        self._perf = {"state": None, "cand": None, "cand_n": 0, "since": 0.0,
+                      "stall_idle_since": None, "busy_note": 0.0, "next": 0.0,
+                      "sample": None, "acts": None, "busy_with": ""}
+        self._perf_result = None
+        self._perf_running = False
+        self._scans: dict[str, list] = {}     # uuid -> [progress, since, reported]
+        self._tune_next = 0.0
+        self._pressure = {}
+        self._pressure_note: float | None = None
+        self._plex_back = False               # Plex came back since last refresh issue
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -91,11 +138,14 @@ class Engine:
                       "path": mount},
             "health": h,
             "plex": {"running": bool(pproc) or reachable, "reachable": reachable,
-                     "libraries": PlexManager.libraries() if reachable else []},
+                     "libraries": PlexManager.libraries() if reachable and not self.light else [],
+                     "perf": {"state": self._perf["state"],
+                              "db_ms": (self._perf["sample"] or {}).get("db_ms"),
+                              "busy_with": self._perf["busy_with"]}},
             "heal": {"enabled": self.heal and bool(load().get("auto_heal", True)),
                      "attempts": self._heal_attempts, "max": HEAL_MAX_ATTEMPTS,
                      "busy": self._busy},
-            "system": {"cpu_pct": round(cpu), "memory": mem,
+            "system": {"cpu_pct": round(cpu), "memory": mem, "pressure": self._pressure,
                        "uptime_hours": round(uptime_hours(), 1),
                        "hostname": socket.gethostname()},
             "disk": disk_stats(str(DATA_DIR)) if DATA_DIR.exists() else {},
@@ -112,6 +162,7 @@ class Engine:
             self._auto_heal(st)
             self._plex_watchdog(st)
             self._trash_guard(st)
+            self._perf_tick(st)
 
     def _edges(self, st: dict) -> None:
         cur = {"mount": st["health"].get("state"), "plex": st["plex"]["reachable"]}
@@ -120,6 +171,8 @@ class Engine:
                 self.event(f"Mount health: {self._prev['mount']} -> {cur['mount']}")
             if cur["plex"] != self._prev["plex"]:
                 self.event("Plex online" if cur["plex"] else "Plex unavailable")
+                if cur["plex"]:
+                    self._plex_back = True
         self._prev = cur
 
     def _auto_heal(self, st: dict) -> None:
@@ -168,7 +221,19 @@ class Engine:
         from .rclone import RcloneManager
         if not PlexManager.processes():
             w.update(misses=0, down_since=0.0, attempts=0)
+            if st["plex"]["reachable"]:
+                # Its API answers, so Plex IS running — just not under a name
+                # we can see (another container/namespace). Starting a second
+                # copy is the one thing we must never do.
+                self._crash["misses"] = 0
+                return
+            self._crash_recovery(now)
             return
+        c = self._crash
+        c["misses"] = 0
+        c["up_since"] = c["up_since"] or now
+        if c["attempts"] and now - c["up_since"] >= CRASH_RESET_S:
+            c["attempts"] = 0
         if st["plex"]["reachable"]:
             w.update(misses=0, down_since=0.0)
             if w["attempts"] and now - w["last"] > 900:
@@ -185,6 +250,191 @@ class Engine:
                    f"(attempt {w['attempts']}/{PLEX_WD_MAX_ATTEMPTS})")
         self.run_action("plex_watchdog", PlexManager.restart)
         w.update(misses=0, down_since=0.0)
+
+    def _crash_recovery(self, now: float) -> None:
+        """Plex's process is gone. Start it again if this watcher manages Plex
+        and nobody stopped it on purpose; back off on repeated crashes."""
+        c = self._crash
+        c["up_since"] = None
+        from .plexhealth import crash_cause, user_stopped
+        from .plexm import PlexManager, _plex_is_local
+        from .rclone import RcloneManager
+        if not self.manage_plex or not _plex_is_local() or user_stopped():
+            c["misses"] = 0
+            return
+        c["misses"] += 1
+        if c["misses"] < 2 or self._busy or now < c["next"]:
+            return
+        if not RcloneManager.mount_healthy():
+            return                      # start() would refuse anyway; mount heal comes first
+        delay = CRASH_BACKOFF_S[min(c["attempts"], len(CRASH_BACKOFF_S) - 1)]
+        c["attempts"] += 1
+        c["next"] = now + delay
+        c["misses"] = 0                 # a new attempt needs 2 fresh misses again
+        cause = crash_cause()
+        self.event(f"Plex is not running - starting it (recovery {c['attempts']}, next try in "
+                   f"{int(delay)}s if it dies again)" + (f". Last Plex error: {cause}" if cause else ""))
+        self.run_action("plex_recover", PlexManager.start)
+
+    # ── responsiveness, busy-cause, tuning, refresh resume, pressure ──
+    def _perf_tick(self, st: dict) -> None:
+        now = time.monotonic()
+        res, self._perf_result = self._perf_result, None
+        if res is not None:
+            self._on_perf(res, st, now)
+        if now < self._perf["next"] or self._perf_running:
+            return
+        self._perf["next"] = now + PERF_INTERVAL_S
+        if not st["plex"]["reachable"]:
+            self._perf.update(state=None, cand=None, cand_n=0, stall_idle_since=None)
+            return
+        self._perf_running = True
+        tune_due = now >= self._tune_next
+        if tune_due:
+            self._tune_next = now + TUNE_INTERVAL_S
+        threading.Thread(target=self._perf_worker, args=(tune_due,), name="perf",
+                         daemon=True).start()
+
+    def _perf_worker(self, tune_due: bool) -> None:
+        from . import plexhealth as ph
+        try:
+            sample, acts, pres = ph.probe(), ph.activities(), ph.pressure()
+            tuned = None
+            if tune_due:
+                tuned = self._tune()
+            self._perf_result = {"sample": sample, "acts": acts, "pressure": pres, "tuned": tuned}
+        except Exception as e:            # monitoring must never kill the watcher
+            self._perf_result = {"sample": {"alive": None, "error": str(e)}, "acts": None,
+                                 "pressure": {}, "tuned": None}
+        finally:
+            self._perf_running = False
+
+    def _tune(self) -> dict | None:
+        from . import plexhealth as ph
+        from .plexm import _plex_is_local
+        s = load()
+        if not s.get("plex_tuning", True) or not _plex_is_local() or not ph.libraries_on_mount():
+            return None
+        hours = {"6h": 6, "12h": 12, "24h": 24}.get(str(s.get("plex_scan_interval", "12h")), 12)
+        return ph.apply_tuning(ph.tuning_targets(hours * 3600))
+
+    def _on_perf(self, res: dict, st: dict, now: float) -> None:
+        from . import plexhealth as ph
+        sample, acts = res["sample"], res["acts"]
+        p = self._perf
+        p["sample"], p["acts"] = sample, acts
+        self._pressure = res.get("pressure") or {}
+        t = res.get("tuned")
+        if t and (t.get("changed") or not t.get("ok")):
+            self.event(f"Plex tuning for a network library: {t.get('msg')}")
+        state = ph.classify(sample)
+        if state == "unknown":
+            return
+        p["busy_with"] = ph.summarize(acts) if acts is not None else "unknown"
+        # hysteresis: announce a new state only after 2 samples agree
+        if state == p["cand"]:
+            p["cand_n"] += 1
+        else:
+            p["cand"], p["cand_n"] = state, 1
+        if p["cand_n"] >= 2 and state != p["state"]:
+            old, p["state"], p["since"] = p["state"], state, now
+            ms = sample.get("db_ms")
+            if state == "fast" and old in ("busy", "stalled"):
+                self.event(f"Plex responsive again (database {ms} ms)")
+            elif state == "busy":
+                self.event(f"Plex is slow (database {ms} ms) - busy with: {p['busy_with']}. "
+                           "Not restarting: that would only throw the work away")
+                p["busy_note"] = now
+            elif state == "stalled":
+                self.event(f"Plex database not answering in {ph.STALLED_MS // 1000} s - "
+                           f"busy with: {p['busy_with']}")
+        elif state == "busy" and p["state"] == "busy" and now - p["busy_note"] >= BUSY_NOTE_S:
+            p["busy_note"] = now
+            self.event(f"Plex still busy ({int((now - p['since']) / 60)} min): {p['busy_with']}")
+        self._stall_check(state, acts, now)
+        if acts is not None:
+            self._stuck_scans(acts, now)
+            self._refresh_resume(acts, st)
+        self._pressure_check(now)
+
+    def _stall_check(self, state: str, acts, now: float) -> None:
+        """Stalled with NO background work for STALL_RESTART_S = a real hang."""
+        p = self._perf
+        idle = acts is not None and len(acts) == 0
+        if state != "stalled" or not idle:
+            p["stall_idle_since"] = None
+            return
+        p["stall_idle_since"] = p["stall_idle_since"] or now
+        if now - p["stall_idle_since"] < STALL_RESTART_S:
+            return
+        w = self._wd
+        if (self._busy or w["attempts"] >= PLEX_WD_MAX_ATTEMPTS
+                or now - w["last"] < PLEX_WD_COOLDOWN_S):
+            return
+        from .plexm import PlexManager
+        from .rclone import RcloneManager
+        if not RcloneManager.mount_healthy():
+            return
+        w["attempts"] += 1
+        w["last"] = now
+        p["stall_idle_since"] = None
+        self.event(f"Plex hung: database silent for {int(STALL_RESTART_S / 60)} min with nothing "
+                   f"running - restarting (attempt {w['attempts']}/{PLEX_WD_MAX_ATTEMPTS})")
+        self.run_action("plex_hang", PlexManager.restart)
+
+    def _stuck_scans(self, acts: list, now: float) -> None:
+        from .plexhealth import SCAN_TYPES
+        live = set()
+        for a in acts:
+            if a["type"] not in SCAN_TYPES:
+                continue
+            live.add(a["uuid"])
+            rec = self._scans.get(a["uuid"])
+            if rec is None or rec[0] != a["progress"]:
+                self._scans[a["uuid"]] = [a["progress"], now, False]
+            elif not rec[2] and now - rec[1] >= STUCK_SCAN_S:
+                rec[2] = True
+                self.event(f"{a['title']} has been at {a['progress']}% for "
+                           f"{int((now - rec[1]) / 3600)} h (at: {a['subtitle'][:60]}). A huge "
+                           "network folder can do this; if it never moves, check the mount "
+                           "(lanflix health) or the scan interval (lanflix plex tune)")
+        for u in list(self._scans):
+            if u not in live:
+                del self._scans[u]
+
+    def _refresh_resume(self, acts: list, st: dict) -> None:
+        from . import plexhealth as ph
+        m = ph.refresh_marker()
+        if not m:
+            self._plex_back = False
+            return
+        wall = time.time()
+        if wall - float(m.get("requested", wall)) > REFRESH_MAX_AGE_S:
+            ph.save_refresh_marker(None)
+            self.event("Metadata refresh: gave up after 7 days")
+            return
+        restarted = self._plex_back or _plex_started_after(float(m.get("issued", 0)))
+        if restarted and st["mount"]["healthy"]:
+            r = ph.issue_refresh([str(k) for k in m.get("sections", [])], force=True)
+            m.update(issued=wall, quiet_since=None, resumes=int(m.get("resumes", 0)) + 1)
+            self._plex_back = False
+            self.event(f"Plex restarted - resumed the metadata/artwork refresh ({r['msg']})")
+        elif ph.metadata_active(acts):
+            m["quiet_since"] = None
+        else:
+            m["quiet_since"] = m.get("quiet_since") or wall
+            if wall - float(m["quiet_since"]) >= REFRESH_DONE_QUIET_S:
+                ph.save_refresh_marker(None)
+                self.event("Metadata/artwork refresh finished")
+                return
+        ph.save_refresh_marker(m)
+
+    def _pressure_check(self, now: float) -> None:
+        from .plexhealth import pressure_problem
+        msg = pressure_problem(self._pressure)
+        if msg and (self._pressure_note is None or now - self._pressure_note >= PRESSURE_NOTE_S):
+            self._pressure_note = now
+            self.event(f"System: {msg}")
 
     def _trash_guard(self, st: dict) -> None:
         if self._trash_done or not st["plex"]["reachable"]:
@@ -224,6 +474,19 @@ class Engine:
     @property
     def busy(self) -> bool:
         return self._busy
+
+
+def _plex_started_after(t: float) -> bool:
+    """Linux: did the running Plex process start after wall-clock *t*?"""
+    if os.name == "nt" or not t:
+        return False
+    try:
+        from .plexm import _pms_pids
+        from .posix import process_start_time
+        starts = [process_start_time(pid) for pid in _pms_pids()]
+        return any(s and s > t + 5 for s in starts)
+    except Exception:
+        return False
 
 
 def recent_events(n: int = 50) -> list[str]:

@@ -1,16 +1,33 @@
+#!/usr/bin/env python3
 """Minimal Plex API stand-in for the Linux CLI test.
 
-identity, sections (pointing at the mount), counts, prefs/trash guard,
-refresh, and library add / edit / remove — enough to drive every
-`lanflix plex` command. Mutating calls are appended to /tmp/plex-calls.
+identity, sections (pointing at the mount), counts, prefs (trash guard +
+network tuning), activities, refresh, and library add / edit / remove —
+enough to drive every `lanflix plex` command. Mutating calls are appended to
+/tmp/plex-calls. Test switches: /tmp/fake-slow (seconds to stall database
+requests), /tmp/fake-activities.xml (what Plex is "busy with").
+
+Copied to <dir>/"Plex Media Server" it also plays the Plex PROCESS (its comm
+name is then "Plex Media Serv"), so crash recovery can be tested for real.
 """
 
 import sys
+import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MOUNT = sys.argv[1]
-STATE = {"autoEmptyTrash": "1", "sections": {
+MOUNT = sys.argv[1] if len(sys.argv) > 1 else open("/tmp/fakeplex-mount").read().strip()
+if sys.argv[0].endswith("Plex Media Server"):      # play the Plex process: same comm name
+    import ctypes
+    ctypes.CDLL(None).prctl(15, b"Plex Media Serv", 0, 0, 0)   # PR_SET_NAME
+PREFS = {"autoEmptyTrash": "1", "FSEventLibraryUpdatesEnabled": "1",
+         "FSEventLibraryPartialScanEnabled": "1", "ScheduledLibraryUpdatesEnabled": "1",
+         "ScheduledLibraryUpdateInterval": "3600", "ButlerTaskDeepMediaAnalysis": "1",
+         "ButlerTaskRefreshLibraries": "1", "ScannerLowPriority": "0"}
+ENUMS = {"ScheduledLibraryUpdateInterval": "900:every 15 minutes|1800:every 30 minutes|3600:hourly|"
+                                           "7200:every 2 hours|21600:every 6 hours|43200:every 12 hours|"
+                                           "86400:daily"}
+STATE = {"sections": {
     "1": {"title": "Movies", "type": "movie", "paths": [f"{MOUNT}/Movies"]},
     "2": {"title": "TV", "type": "show", "paths": [f"{MOUNT}/TV Series", f"{MOUNT}/Gone"]},
 }}
@@ -40,10 +57,23 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         return u.path, urllib.parse.parse_qs(u.query)
 
+    def _stall(self):
+        try:
+            time.sleep(float(open("/tmp/fake-slow").read().strip() or 0))
+        except (OSError, ValueError):
+            pass
+
     def do_GET(self):
         p, _ = self._req()
         if p is None:
             return
+        if p == "/activities":
+            try:
+                return self._xml(open("/tmp/fake-activities.xml").read())
+            except OSError:
+                return self._xml('<MediaContainer size="0"></MediaContainer>')
+        if p == "/library/sections" or p.endswith("/all"):
+            self._stall()
         if p == "/identity":
             return self._xml('<MediaContainer machineIdentifier="fake"/>')
         if p == "/library/sections":
@@ -56,16 +86,16 @@ class H(BaseHTTPRequestHandler):
         if p.endswith("/all"):
             return self._xml('<MediaContainer totalSize="42"/>')
         if p.endswith("/refresh"):
-            note("refresh " + p)
+            note("refresh " + p + (" force" if "force=1" in self.path else ""))
             return self._xml("<ok/>")
         if p == "/system/agents":
             return self._xml('<MediaContainer><Agent identifier="tv.plex.agents.movie"/>'
                              '<Agent identifier="tv.plex.agents.series"/></MediaContainer>')
         if p == "/:/prefs":
-            return self._xml(
-                f'<MediaContainer><Setting id="autoEmptyTrash" value="{STATE["autoEmptyTrash"]}"/>'
-                '<Setting id="FSEventLibraryUpdatesEnabled" value="0"/>'
-                '<Setting id="ScheduledLibraryUpdatesEnabled" value="0"/></MediaContainer>')
+            rows = "".join(f'<Setting id="{k}" value="{v}"'
+                           + (f' enumValues="{ENUMS[k]}"' if k in ENUMS else "") + "/>"
+                           for k, v in PREFS.items())
+            return self._xml(f"<MediaContainer>{rows}</MediaContainer>")
         return self._xml("<x/>", 404)
 
     def do_POST(self):
@@ -83,9 +113,11 @@ class H(BaseHTTPRequestHandler):
         p, q = self._req()
         if p is None:
             return
-        if p == "/:/prefs" and q.get("autoEmptyTrash") == ["0"]:
-            STATE["autoEmptyTrash"] = "0"
-            note("trash off")
+        if p == "/:/prefs":
+            for k, v in q.items():
+                if k in PREFS and k != "X-Plex-Token":
+                    PREFS[k] = v[0]
+                    note("trash off" if (k, v[0]) == ("autoEmptyTrash", "0") else f"pref {k}={v[0]}")
             return self._xml("<ok/>")
         k = p.rsplit("/", 1)[-1]
         if p.startswith("/library/sections/") and k in STATE["sections"]:
@@ -107,4 +139,5 @@ class H(BaseHTTPRequestHandler):
         return self._xml("<x/>", 404)
 
 
-HTTPServer(("127.0.0.1", 32400), H).serve_forever()
+ThreadingHTTPServer.allow_reuse_address = True
+ThreadingHTTPServer(("127.0.0.1", 32400), H).serve_forever()
