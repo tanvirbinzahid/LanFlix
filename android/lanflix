@@ -15,6 +15,20 @@ if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " /pro
   su -c "mkdir -p '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || \
     echo "WARNING: could not attach PLEX_DATA=$PLEX_DATA" >&2
 fi
+# Optional: Plex's DATABASE on fast internal storage while the rest (artwork)
+# stays on PLEX_DATA. A database on an SD card makes every cold page load take
+# 10-20 s.  ~/.lanflix-android.conf:  PLEX_DB=/data/lanflix-plexdb
+# If it can't be attached we stop: starting Plex on the stale copy would split
+# your library in two.
+if [ -n "${PLEX_DB:-}" ]; then
+  PDB="$ROOTFS/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases"
+  PDBM=$(printf '%s' "$PDB" | sed 's/ /\\040/g')
+  if ! grep -qF " $PDBM " /proc/mounts 2>/dev/null; then
+    su -c "[ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] && mkdir -p '$PDB' && mount --bind '$PLEX_DB' '$PDB'" || {
+      echo "ERROR: Plex database PLEX_DB=$PLEX_DB could not be attached - not starting (see docs/ANDROID.md)" >&2
+      exit 1; }
+  fi
+fi
 # The phone's own storage (Download, Movies, …) appears READ-ONLY at /mnt/phone,
 # so Plex libraries can use local files.  PHONE_STORAGE=off in
 # ~/.lanflix-android.conf turns it off. Never left attached writable.

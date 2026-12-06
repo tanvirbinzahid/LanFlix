@@ -3,6 +3,7 @@
 #
 #   bash android/setup-android.sh
 #   PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex bash android/setup-android.sh   # Plex data on an SD card
+#   PLEX_DB=/data/lanflix-plexdb  …                    # …but its database on fast internal storage
 #
 # 1. creates an Ubuntu 24.04 chroot in ~/ubuntu-rootfs (or reuses yours)
 # 2. copies LANflix into it (/opt/lanflix) and runs install-linux.sh there,
@@ -15,6 +16,8 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 ROOTFS=${UBUNTU_ROOTFS:-$HOME/ubuntu-rootfs}
 P=/data/data/com.termux/files/usr
 say(){ printf '\033[36m==>\033[0m %s\n' "$*"; }
+# set_conf KEY VALUE: update one line of ~/.lanflix-android.conf, keep the rest
+set_conf(){ f="$HOME/.lanflix-android.conf"; touch "$f"; grep -v "^$1=" "$f" > "$f.tmp" || true; printf '%s=%s\n' "$1" "$2" >> "$f.tmp"; mv "$f.tmp" "$f"; }
 ok(){  printf '  \033[32m[ok]\033[0m %s\n' "$*"; }
 
 [ -d "$P" ] || { echo "run this inside Termux" >&2; exit 1; }
@@ -79,7 +82,7 @@ in_chroot "apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq inst
 
 if [ -n "${PLEX_DATA:-}" ]; then
   say "Plex data on $PLEX_DATA"
-  printf 'PLEX_DATA=%s\n' "$PLEX_DATA" > "$HOME/.lanflix-android.conf"
+  set_conf PLEX_DATA "$PLEX_DATA"
   V="$ROOTFS/var/lib/plexmediaserver"
   if ! grep -q " $V " /proc/mounts; then
     # move whatever the package created, then bind the big volume in its place
@@ -95,6 +98,19 @@ fi
 
 # Entering Ubuntu (~/ubuntu-shell) prints the LANflix commands.
 su -c "cp '$HERE/android/ubuntu-motd.sh' '$ROOTFS/etc/profile.d/lanflix.sh' && chmod 644 '$ROOTFS/etc/profile.d/lanflix.sh'"
+
+if [ -n "${PLEX_DB:-}" ]; then
+  say "Plex database on $PLEX_DB"
+  set_conf PLEX_DB "$PLEX_DB"
+  V="$ROOTFS/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases"
+  VM=$(printf '%s' "$V" | sed 's/ /\\040/g')
+  if ! grep -qF " $VM " /proc/mounts; then
+    # first time: copy the database over (Plex must not be running)
+    su -c "mkdir -p '$PLEX_DB' '$V' && { [ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] || cp -a '$V/.' '$PLEX_DB/'; } && mount --bind '$PLEX_DB' '$V'"
+  fi
+  in_chroot "chown -R plex:plex '/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases'"
+  ok "Plex database → $PLEX_DB"
+fi
 
 say "Termux commands"
 for f in lanflix lanflix-service lanflix-update ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done

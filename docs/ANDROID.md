@@ -59,6 +59,22 @@ PLEX_DATA=/mnt/expand/<id>/lanflix-plex bash LanFlix/android/setup-android.sh
 
 The choice is remembered (`~/.lanflix-android.conf`) for later runs.
 
+**Keep Plex's database on internal storage** (strongly recommended with an SD
+card): an SD card is slow at the small random reads a database does, so pages
+take 10–20 s whenever Plex's database isn't in memory. Artwork stays on the
+card; only the database (~1–2 GB) moves:
+
+```bash
+~/lanflix-service stop
+PLEX_DATA=/mnt/expand/<id>/lanflix-plex PLEX_DB=/data/lanflix-plexdb bash LanFlix/android/setup-android.sh
+~/lanflix-service start
+```
+
+Measured on a Redmi Note 7 Pro (17,000 movies, memory cache cleared): Movies
+page 23 s → 0.4 s, search 16 s → 0.8 s, home screen 15 s → 0.1 s. If the
+database folder can't be attached, LANflix refuses to start Plex rather than
+open the old copy.
+
 ## 3. First-time configuration
 
 Still in Termux:
@@ -168,4 +184,6 @@ and Plex data are kept. Updating Ubuntu itself: `~/ubuntu-shell`, then
 | `pkg install` fails / "unable to locate package" | `pkg update`, then retry. |
 | Phone runs out of memory | Big library refreshes on 3–4 GB phones need swap. Add a swap file (needs root): `su -c "dd if=/dev/zero of=/data/lanflix.swap bs=1M count=4096 && chmod 600 /data/lanflix.swap && mkswap /data/lanflix.swap && swapon /data/lanflix.swap"`. Create it in a quiet moment; writing gigabytes at once can stall a busy phone. |
 | `lanflix local` says Plex can't read `/mnt/phone` | `~/lanflix plex restart` (Plex picks up its new permission on restart). |
+| Plex is slow to open pages (10 s+) | The database is on an SD card: move it to internal storage with `PLEX_DB` (section 2). |
+| "Plex database PLEX_DB=… could not be attached" | The folder in `~/.lanflix-android.conf` is missing or empty. Restore it, or remove the `PLEX_DB=` line to go back to the database on PLEX_DATA. |
 | Mount unhealthy | `~/lanflix health`, then `~/lanflix remount`. The service also heals it by itself. |
