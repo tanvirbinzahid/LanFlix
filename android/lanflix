@@ -15,6 +15,13 @@ if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " /pro
   su -c "mkdir -p '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || \
     echo "WARNING: could not attach PLEX_DATA=$PLEX_DATA" >&2
 fi
+# The phone's own storage (Download, Movies, …) appears READ-ONLY at /mnt/phone,
+# so Plex libraries can use local files.  PHONE_STORAGE=off in
+# ~/.lanflix-android.conf turns it off. Never left attached writable.
+PHONE_STORAGE=${PHONE_STORAGE:-/data/media/0}
+if [ "$PHONE_STORAGE" != off ] && ! grep -q " $ROOTFS/mnt/phone " /proc/mounts 2>/dev/null; then
+  su -c "[ -d '$PHONE_STORAGE' ] && mkdir -p '$ROOTFS/mnt/phone' && mount --bind '$PHONE_STORAGE' '$ROOTFS/mnt/phone' && { /data/adb/magisk/busybox mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || { umount '$ROOTFS/mnt/phone'; echo 'WARNING: phone storage not attached (could not make it read-only)' >&2; }; }" 2>/dev/null
+fi
 ARGS=""
 for a in "$@"; do ARGS="$ARGS '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"; done
 B64=$(printf 'cd /root; exec /usr/local/bin/lanflix%s\n' "$ARGS" | base64 | tr -d '\n')

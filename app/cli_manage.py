@@ -209,15 +209,22 @@ def plex(a) -> int:
                       else PlexManager.scan_all(force=a.force))
     if act == "add":                            # plex add NAME TYPE FOLDER [FOLDER...]
         if len(a.args) < 3:
-            out(BAD, "usage: lanflix plex add NAME movie|show|artist|photo FOLDER [FOLDER…]")
+            out(BAD, "usage: lanflix plex add NAME movie|show|artist|photo FOLDER [FOLDER…]\n"
+                     "       folders can be on the media mount or local (see: lanflix local)")
             return 1
-        return result(PlexManager.add_library(a.args[0], a.args[1], a.args[2:]))
+        folders = _check_folders(a.args[2:])
+        if folders is None:
+            return 1
+        return result(PlexManager.add_library(a.args[0], a.args[1], folders))
     if act == "edit":                           # plex edit KEY [--name N] [--add F] [--remove F]
         if not a.args:
             out(BAD, "usage: lanflix plex edit KEY [--name N] [--add FOLDER] [--remove FOLDER]")
             return 1
+        adds = _check_folders(a.add or [])
+        if adds is None:
+            return 1
         return result(PlexManager.update_library(a.args[0], name=a.name or None,
-                                                 add_paths=a.add or [], remove_paths=a.remove or []))
+                                                 add_paths=adds, remove_paths=a.remove or []))
     if act == "remove":
         if not a.args:
             out(BAD, "usage: lanflix plex remove KEY --yes")
@@ -242,6 +249,227 @@ def plex(a) -> int:
             if r["auto_empty_trash"] else "automatic trash emptying is off (safe)")
         return 0
     return result(PlexManager.protect_trash())        # protect-trash
+
+
+# ── folders for Plex libraries: on the media mount OR local ─────────────
+def _plex_ids():
+    """(uid, set of gids) of the plex user, or None (Windows / no plex user)."""
+    if os.name == "nt":
+        return None
+    try:
+        import pwd
+        pw = pwd.getpwnam("plex")
+    except (ImportError, KeyError):
+        return None
+    try:
+        gids = set(os.getgrouplist("plex", pw.pw_gid))
+    except OSError:
+        gids = {pw.pw_gid}
+    return pw.pw_uid, gids
+
+
+def plex_can_read(path: str) -> bool | None:
+    """Can the plex user list *path*? None when it can't be told (Windows, no
+    plex user). Walks every parent: each needs x, the folder itself r+x."""
+    ids = _plex_ids()
+    if ids is None:
+        return None
+    uid, gids = ids
+    if uid == 0:
+        return True
+    p = Path(path).resolve()
+    chain = [*reversed(p.parents), p]
+    for i, d in enumerate(chain):
+        try:
+            st = d.stat()
+        except OSError:
+            return False
+        need = 0o5 if i == len(chain) - 1 else 0o1      # r+x on the folder, x on parents
+        if st.st_uid == uid:
+            bits = (st.st_mode >> 6) & 0o7
+        elif st.st_gid in gids:
+            bits = (st.st_mode >> 3) & 0o7
+        else:
+            bits = st.st_mode & 0o7
+        if bits & need != need:
+            return False
+    return True
+
+
+def _check_folders(paths: list[str]) -> list[str] | None:
+    """Normalise library folders and refuse ones Plex could never read.
+    Folders on the media mount are left to the mount guard (they may be
+    briefly missing while it reconnects); local ones must exist now."""
+    from .plexm import _on_media_mount
+    good = []
+    for raw in paths:
+        p = str(raw).strip()
+        if not p:
+            continue
+        if os.name != "nt":
+            p = os.path.abspath(os.path.expanduser(p))
+        if _on_media_mount(p):
+            good.append(p)
+            continue
+        if not os.path.isdir(p):
+            out(BAD, f"folder not found: {p}")
+            return None
+        readable = plex_can_read(p)
+        if readable is False:
+            out(BAD, f"the plex user cannot read {p}")
+            print(c("    fix: chmod o+rx on it (and o+x on its parents), or add plex to the "
+                    "folder's group:  usermod -a -G <group> plex", "dim"))
+            return None
+        out(OK, f"local folder {p}")
+        good.append(p)
+    return good
+
+
+def _folder_size(path: str, budget: float = 3.0) -> tuple[int, int, bool]:
+    """(bytes, files, complete) — stops after *budget* seconds."""
+    total = files = 0
+    end = time.monotonic() + budget
+    for root, _d, names in os.walk(path, onerror=lambda e: None):
+        for n in names:
+            try:
+                st = os.lstat(os.path.join(root, n))
+                blocks = getattr(st, "st_blocks", None)   # real disk use (sparse-safe)
+                total += blocks * 512 if blocks is not None else st.st_size
+                files += 1
+            except OSError:
+                pass
+        if time.monotonic() > end:
+            return total, files, False
+    return total, files, True
+
+
+def _local_roots() -> list[str]:
+    """Likely local media folders: phone storage (Android), extra disks, home."""
+    if os.name == "nt":
+        import string
+        return [f"{d}:\\" for d in string.ascii_uppercase if os.path.isdir(f"{d}:\\")]
+    from .rclone import current_mount
+    mnt = str(current_mount()).rstrip("/")
+    roots = []
+    for base in ("/mnt/phone", "/mnt", "/media", "/srv"):
+        if not os.path.isdir(base):
+            continue
+        if base == "/mnt/phone":
+            roots.append(base)
+            continue
+        for d in sorted(os.listdir(base)):
+            full = os.path.join(base, d)
+            if os.path.isdir(full) and full != mnt and full != "/mnt/phone":
+                roots.append(full)
+    return roots
+
+
+def local(a) -> int:
+    """lanflix local [list|show FOLDER|add NAME TYPE FOLDER…|attach KEY FOLDER…]"""
+    act = a.action
+    if act == "list":
+        roots = _local_roots()
+        if not roots:
+            print("  No local storage found besides the media mount.")
+            return 0
+        rows = []
+        for r in roots:
+            try:
+                kids = [k for k in sorted(os.listdir(r)) if not k.startswith(".")
+                        and os.path.isdir(os.path.join(r, k))]
+            except OSError:
+                kids = []
+            ok_ = plex_can_read(r)
+            rows.append([r, {True: c("✓", "ok"), False: c("✗ no access", "bad"), None: "—"}[ok_],
+                         ", ".join(kids[:6]) + (" …" if len(kids) > 6 else "")])
+        table(rows, ["FOLDER", "PLEX CAN READ", "INSIDE"])
+        print(c("\n  new library:   lanflix local add \"Phone Movies\" movie /mnt/phone/Movies"
+                "\n  add to one:    lanflix local attach KEY /mnt/phone/Movies   (KEY from: lanflix plex libraries)",
+                "dim"))
+        return 0
+    if act == "show":
+        if not a.args:
+            out(BAD, "usage: lanflix local show FOLDER")
+            return 1
+        p = os.path.abspath(os.path.expanduser(a.args[0]))
+        if not os.path.isdir(p):
+            out(BAD, f"folder not found: {p}")
+            return 1
+        size, n, done = _folder_size(p)
+        readable = plex_can_read(p)
+        out(OK if readable is not False else BAD,
+            f"{p}: {n:,} files, {size / 1024 ** 3:.1f} GB{'' if done else '+ (still counting)'}"
+            + {True: "  · plex can read", False: "  · plex CANNOT read", None: ""}[readable])
+        return 0
+    from .plexm import PlexManager
+    if act == "add":                             # local add NAME TYPE FOLDER…
+        if len(a.args) < 3:
+            out(BAD, "usage: lanflix local add NAME movie|show|artist|photo FOLDER [FOLDER…]")
+            return 1
+        folders = _check_folders(a.args[2:])
+        if not folders:
+            return 1
+        return result(PlexManager.add_library(a.args[0], a.args[1], folders))
+    # attach KEY FOLDER…
+    if len(a.args) < 2:
+        out(BAD, "usage: lanflix local attach KEY FOLDER [FOLDER…]   (KEY from: lanflix plex libraries)")
+        return 1
+    folders = _check_folders(a.args[1:])
+    if not folders:
+        return 1
+    return result(PlexManager.update_library(a.args[0], add_paths=folders))
+
+
+# ── rclone cache: size limit + how long files stay ──────────────────────
+def cache(a) -> int:
+    s = config.load()
+    changes = {}
+    if a.size:
+        v = config.normalize_cache_size(a.size)
+        if not v:
+            out(BAD, f"invalid size '{a.size}' — e.g. 500M, 20G, 1T  (range "
+                     f"{config.CACHE_SIZE_RANGE[0]}–{config.CACHE_SIZE_RANGE[1]})")
+            return 1
+        changes["vfs_cache_max_size"] = v
+    if a.age:
+        v = config.normalize_cache_age(a.age)
+        if not v:
+            out(BAD, f"invalid age '{a.age}' — e.g. 12h, 3d, 2w  (range "
+                     f"{config.CACHE_AGE_RANGE[0]}–{config.CACHE_AGE_RANGE[1]})")
+            return 1
+        changes["vfs_cache_max_age"] = v
+    if a.mode:
+        changes["vfs_cache_mode"] = a.mode
+    if changes:
+        s = config.save(changes)
+        bad = [k for k, v in changes.items() if s.get(k) != v]
+        if bad:
+            out(BAD, f"could not save {', '.join(bad)} (settings file unreadable?)")
+            return 1
+        for k, v in changes.items():
+            out(OK, f"{k} = {v}")
+    from .rclone import CACHE_DIR
+    used, _n, done = _folder_size(str(CACHE_DIR), budget=20.0) if CACHE_DIR.is_dir() else (0, 0, True)
+    limit = config.parse_size(s.get("vfs_cache_max_size", ""))
+    use = f"{used / 1024 ** 3:.1f} GB" + ("+" if not done else "")
+    if limit:
+        use += f" ({used / limit * 100:.0f}% of the limit)"
+    rows = [["mode", s.get("vfs_cache_mode"), "off · minimal · writes · full (full keeps what was watched)"],
+            ["max size", s.get("vfs_cache_max_size"), "oldest files are evicted above this"],
+            ["max age", s.get("vfs_cache_max_age"), "files unused this long are deleted"],
+            ["in use", use, str(CACHE_DIR)]]
+    table(rows, ["CACHE", "VALUE", ""])
+    if changes:
+        if _mounted(_active_target()):
+            print(c("  applies on the next mount — run: lanflix remount", "warn"))
+    else:
+        print(c("\n  change:  lanflix cache --size 20G --age 7d   [--mode full]", "dim"))
+    return 0
+
+
+def _active_target():
+    from .rclone import current_mount
+    return current_mount()
 
 
 # ── settings (Settings page) ────────────────────────────────────────────
@@ -288,8 +516,14 @@ def settings(a) -> int:
         out(BAD, f"unknown setting '{key}' (see: lanflix settings show)")
         return 1
     val = _coerce(key, raw)
+    if key == "vfs_cache_max_size":
+        val = config.normalize_cache_size(raw) or raw
+    elif key == "vfs_cache_max_age":
+        val = config.normalize_cache_age(raw) or raw
     if not config._valid_value(key, val):
-        allowed = config._VALUE_ENUMS.get(key) or config._RANGES.get(key)
+        allowed = (config._VALUE_ENUMS.get(key) or config._RANGES.get(key)
+                   or {"vfs_cache_max_size": config.CACHE_SIZE_RANGE,
+                       "vfs_cache_max_age": config.CACHE_AGE_RANGE}.get(key))
         out(BAD, f"invalid value for {key}" + (f" (allowed: {sorted(allowed) if isinstance(allowed, set) else allowed})" if allowed else ""))
         return 1
     config.save({key: val})

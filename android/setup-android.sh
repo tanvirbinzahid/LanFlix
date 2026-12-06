@@ -93,6 +93,8 @@ cat <<EOF
     ~/lanflix setup              pick your media server and folder
     ~/lanflix-service start      mount + auto-heal + Plex in the background
     ~/lanflix dashboard          live status
+    ~/lanflix local              phone storage (/mnt/phone) for Plex libraries
+    ~/lanflix cache --size 20G --age 7d   stream cache limits
   Plex Web:  http://<phone-ip>:32400/web   (sign in with your Plex account once)
   Autostart after reboot needs the Termux:Boot app (F-Droid), opened once.
 EOF

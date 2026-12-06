@@ -25,8 +25,16 @@ Page {
     // ── option sets ──
     readonly property var dirCacheOpts: ["1h", "6h", "12h", "24h", "48h", "72h", "168h"]
     readonly property var vfsModeOpts: ["minimal", "writes", "full", "off"]
-    readonly property var vfsSizeOpts: ["1G", "5G", "10G", "25G", "50G", "100G"]
-    readonly property var vfsAgeOpts: ["1h", "6h", "12h", "24h", "48h", "72h"]
+    // Size/age also accept custom values (set via `lanflix cache`): a saved
+    // value that is not in the menu is added to it, so Save keeps it.
+    readonly property var vfsSizeBase: ["1G", "5G", "10G", "25G", "50G", "100G", "200G"]
+    readonly property var vfsAgeBase: ["1h", "6h", "12h", "24h", "48h", "72h", "7d", "14d", "30d"]
+    property var vfsSizeOpts: vfsSizeBase
+    property var vfsAgeOpts: vfsAgeBase
+    function withValue(base, v) {
+        var s = String(v || "")
+        return (s === "" || base.indexOf(s) >= 0) ? base : base.concat([s])
+    }
     readonly property var bwOpts: ["off", "1M", "5M", "10M", "25M", "50M", "100M"]
     readonly property var bufOpts: ["8M", "16M", "32M", "64M", "128M", "256M"]
 
@@ -77,6 +85,8 @@ Page {
         retrySpin.value = Number(settingsMap.mount_retries !== undefined ? settingsMap.mount_retries : 3)
         dcCombo.curIndex = idxOf(dirCacheOpts, settingsMap.dir_cache_time)
         vmCombo.curIndex = vfsModeOpts.indexOf(String(settingsMap.vfs_cache_mode || "minimal"))
+        vfsSizeOpts = withValue(vfsSizeBase, settingsMap.vfs_cache_max_size)
+        vfsAgeOpts = withValue(vfsAgeBase, settingsMap.vfs_cache_max_age)
         vsCombo.curIndex = idxOf(vfsSizeOpts, settingsMap.vfs_cache_max_size)
         vaCombo.curIndex = idxOf(vfsAgeOpts, settingsMap.vfs_cache_max_age)
         bwCombo.curIndex = bwOpts.indexOf(String(settingsMap.bwlimit || "off"))

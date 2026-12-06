@@ -256,15 +256,15 @@ def main() -> int:
     backend.openLibrary("1")
 
     # ── caching presets (config.py contract) ──
-    from app.config import CACHE_PRESETS, _VALUE_ENUMS, match_preset
+    from app.config import CACHE_PRESETS, _valid_value, match_preset
     presets = json.loads(backend.getPresets())
     check([p["key"] for p in presets["presets"]] ==
           ["low_storage", "balanced", "streaming"],
           "getPresets exposes the three preset cards in order")
-    check(all(v in _VALUE_ENUMS[k]
+    check(all(_valid_value(k, v)
               for p in CACHE_PRESETS.values()
               for k, v in p["values"].items()),
-          "every preset value passes the save() validator enums")
+          "every preset value passes the save() validator")
     check(presets["active"] is None,
           "fresh sandbox reports Custom (defaults match no preset)")
     fake = {"vfs_cache_mode": "minimal", "vfs_cache_max_size": "10G",

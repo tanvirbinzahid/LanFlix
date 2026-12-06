@@ -97,6 +97,9 @@ fi
 # Android kernels only let members of aid_inet open sockets (GID 3003).
 if getent group aid_inet >/dev/null && id plex >/dev/null 2>&1; then
   usermod -a -G aid_inet,aid_net_raw plex && ok "plex user may use the network (Android aid_inet)"
+  # Phone storage (shown read-only at /mnt/phone) is group media_rw, GID 1023.
+  getent group 1023 >/dev/null || groupadd -g 1023 aid_media_rw
+  usermod -a -G "$(getent group 1023 | cut -d: -f1)" plex && ok "plex user may read phone storage (/mnt/phone)"
 fi
 
 say "LANflix"

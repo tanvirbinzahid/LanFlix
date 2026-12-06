@@ -295,6 +295,15 @@ def build_parser() -> argparse.ArgumentParser:
     px.add_argument("--force", action="store_true", help="scan even if the mount looks unhealthy")
     px.add_argument("--yes", action="store_true")
 
+    lo = cmd("local", m.local, "local folders for Plex (phone storage, disks): list, show, add, attach")
+    lo.add_argument("action", nargs="?", default="list", choices=["list", "show", "add", "attach"])
+    lo.add_argument("args", nargs="*")
+
+    ca = cmd("cache", m.cache, "rclone cache: size limit and how long files stay")
+    ca.add_argument("--size", help="max cache size, e.g. 500M, 20G, 1T")
+    ca.add_argument("--age", help="delete files unused this long, e.g. 12h, 3d, 2w")
+    ca.add_argument("--mode", choices=["off", "minimal", "writes", "full"])
+
     se = cmd("settings", m.settings, "show/set settings, cache presets")
     se.add_argument("action", choices=["show", "set", "presets", "preset"])
     se.add_argument("args", nargs="*")

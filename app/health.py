@@ -232,7 +232,12 @@ class HealthModel:
                     return
                 for f in files:
                     try:
-                        total += os.stat(os.path.join(root, f)).st_size
+                        st = os.stat(os.path.join(root, f))
+                        # Full-mode cache files are SPARSE (apparent size = the
+                        # whole movie, disk use = what was played): count the
+                        # blocks really stored where the OS reports them.
+                        blocks = getattr(st, "st_blocks", None)
+                        total += blocks * 512 if blocks is not None else st.st_size
                     except OSError:
                         pass
             box["bytes"] = total

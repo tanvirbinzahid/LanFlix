@@ -106,8 +106,6 @@ if os.name != "nt":                  # Linux defaults: no Windows paths
 _VALUE_ENUMS: dict[str, set[str]] = {
     "dir_cache_time": {"1h", "6h", "12h", "24h", "48h", "72h", "168h"},
     "vfs_cache_mode": {"off", "minimal", "writes", "full"},
-    "vfs_cache_max_size": {"1G", "5G", "10G", "25G", "50G", "100G"},
-    "vfs_cache_max_age": {"1h", "6h", "12h", "24h", "48h", "72h"},
     "buffer_size": {"8M", "16M", "32M", "64M", "128M", "256M"},
     "bwlimit": {"off", "1M", "5M", "10M", "25M", "50M", "100M"},
 }
@@ -150,9 +148,49 @@ def _valid_links(value) -> bool:
     return True
 
 
+# Cache size / age take any value in a sane range (not just the menu entries),
+# e.g. "20G", "500M", "7d", "36h". Strict regexes keep them single plain rclone
+# tokens, so the argv-safety guarantee above still holds.
+_SIZE_RE = re.compile(r"^([1-9][0-9]{0,5})([MGT])$")
+_AGE_RE = re.compile(r"^([1-9][0-9]{0,5})([mhdw])$")
+_SIZE_MB = {"M": 1, "G": 1024, "T": 1024 * 1024}
+_AGE_MIN = {"m": 1, "h": 60, "d": 1440, "w": 10080}
+CACHE_SIZE_RANGE = ("100M", "10T")
+CACHE_AGE_RANGE = ("5m", "365d")
+
+
+def normalize_cache_size(value) -> str | None:
+    """'20g' / '20GB' / ' 20 G ' -> '20G'; None when invalid or out of range."""
+    v = str(value or "").strip().replace(" ", "").upper().removesuffix("B")
+    m = _SIZE_RE.match(v)
+    if not m:
+        return None
+    mb = int(m.group(1)) * _SIZE_MB[m.group(2)]
+    return v if 100 <= mb <= 10 * 1024 * 1024 else None
+
+
+def normalize_cache_age(value) -> str | None:
+    """'7d' / '7 days' / '36H' -> '7d' / '36h'; None when invalid or out of range."""
+    v = str(value or "").strip().lower().replace(" ", "")
+    for long_, short in (("minutes", "m"), ("minute", "m"), ("min", "m"), ("hours", "h"),
+                         ("hour", "h"), ("days", "d"), ("day", "d"), ("weeks", "w"), ("week", "w")):
+        if v.endswith(long_):
+            v = v[: -len(long_)] + short
+            break
+    m = _AGE_RE.match(v)
+    if not m:
+        return None
+    mins = int(m.group(1)) * _AGE_MIN[m.group(2)]
+    return v if 5 <= mins <= 365 * 1440 else None
+
+
 def _valid_value(key, value) -> bool:
     if key == "links":
         return _valid_links(value)
+    if key == "vfs_cache_max_size":
+        return normalize_cache_size(value) == str(value)
+    if key == "vfs_cache_max_age":
+        return normalize_cache_age(value) == str(value)
     if key in _VALUE_ENUMS:
         return str(value) in _VALUE_ENUMS[key]
     if key in _RANGES:
@@ -235,11 +273,11 @@ def match_preset(settings: dict | None = None) -> str | None:
 
 
 def parse_size(text: str) -> int | None:
-    """'5G'/'300M'/'750K' → bytes; None if unparseable (honest omission)."""
-    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMG]?)\s*", str(text or ""))
+    """'5G'/'300M'/'750K'/'1T' → bytes; None if unparseable (honest omission)."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)\s*", str(text or ""))
     if not m:
         return None
-    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[m.group(2).upper()]
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[m.group(2).upper()]
     try:
         return int(float(m.group(1)) * mult)
     except ValueError:
