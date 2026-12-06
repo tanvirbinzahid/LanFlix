@@ -83,7 +83,7 @@ Open **Termux**. You are in Termux's own Linux, **not** Ubuntu yet. Two ways in:
 | You type (in Termux) | What happens |
 |---|---|
 | `~/lanflix dashboard` | runs one LANflix command inside Ubuntu, then returns to Termux |
-| `~/ubuntu-shell` | opens a shell **inside Ubuntu**: the prompt becomes `root@localhost:~#` and a list of commands is shown. Type `lanflix …` (no `~/`). `exit` returns to Termux. |
+| `~/ubuntu-shell` | opens a shell **inside Ubuntu**: the prompt becomes `root@localhost:/#` and a list of commands is shown. Type `lanflix …` (no `~/`). `exit` returns to Termux. |
 
 So these two are the same:
 
