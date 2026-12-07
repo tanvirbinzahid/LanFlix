@@ -154,11 +154,12 @@ def cmd_doctor(_a) -> int:
                         "work. Too many scans? lanflix plex tune", "dim"))
             tail = ph.LogTail(max_bytes=262144)
             tail.pos, tail.ino = 0, None                # read the recent end of the log once
-            blocked = ph.count_write_blocked(tail.read_new())
+            blocked = ph.recent_write_blocked(tail.read_new(), minutes=15)
             out(BAD if blocked else OK,
                 "Plex database writes (playback start, watch progress): "
-                + (f"FAILING - {blocked}x 'busy database' in the recent log; the watcher pauses "
+                + (f"FAILING - {blocked}x 'busy database' in the last 15 min; the watcher pauses "
                    "the background refresh (or: lanflix plex refresh --cancel)" if blocked else "ok"))
+            problems += bool(blocked)
             m = ph.refresh_marker()
             if m:
                 hours = load().get("plex_heavy_hours", "1-7")

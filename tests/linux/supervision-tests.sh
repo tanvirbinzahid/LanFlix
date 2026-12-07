@@ -69,7 +69,7 @@ cat > /tmp/fake-activities.xml <<'XML'
 <MediaContainer size="1"><Activity uuid="m1" type="library.update.item.metadata" title="Updating Metadata" subtitle="Dune" progress="49"></Activity></MediaContainer>
 XML
 sleep 8
-echo "Dec 06, 2026 23:38:17.384 [1] ERROR - Waited over 10 seconds for a busy database; giving up." >> "$PLOG/Plex Media Server.log"
+echo "$(LC_ALL=C date '+%b %d, %Y %H:%M:%S').384 [1] ERROR - Waited over 10 seconds for a busy database; giving up." >> "$PLOG/Plex Media Server.log"
 waitfor 'grep -q "Paused the background work" "$LANFLIX_HOME/events.log"' 40 && ok "blocked writes (playback error) pause the refresh" || { no "blocked writes pause the refresh"; tail -4 "$LANFLIX_HOME/events.log"; }
 grep -q "cancel /library/sections/all/refresh" /tmp/plex-calls && ok "Plex was told to cancel the refresh" || no "Plex was told to cancel the refresh"
 grep -q '"paused": true' "$LANFLIX_HOME/plex-refresh.json" && ok "refresh kept, marked paused (continues at night)" || no "refresh marked paused"

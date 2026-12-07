@@ -420,3 +420,13 @@ def test_night_pause_for_playback_holds_30_min_no_flip_flop(sandbox, monkeypatch
     ph.save_refresh_marker(m)
     e._on_perf(_perf(acts_xml="<MediaContainer/>"), ST, 3000)
     assert calls[-1][0] == "refresh" and not ph.refresh_marker()["paused"]
+
+
+def test_recent_write_blocked_counts_only_fresh_lines():
+    now = time.mktime(time.strptime("Dec 07, 2026 23:40:00", "%b %d, %Y %H:%M:%S"))
+    data = (b"Dec 07, 2026 22:38:17.384 [1] ERROR - Waited over 10 seconds for a busy database; giving up.\n"
+            b"Dec 07, 2026 23:30:01.100 [1] ERROR - Waited over 10 seconds for a busy database; giving up.\n"
+            b"Dec 07, 2026 23:39:59.900 [1] ERROR - Waited over 10 seconds for a busy database; giving up.\n"
+            b"Dec 07, 2026 23:39:59.900 [1] ERROR - something else\n")
+    assert ph.recent_write_blocked(data, minutes=15, now=now) == 2
+    assert ph.count_write_blocked(data) == 3

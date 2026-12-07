@@ -184,6 +184,26 @@ def count_write_blocked(data: bytes) -> int:
     return len(_WRITE_BLOCKED.findall(data))
 
 
+_LOG_TS = re.compile(rb"^(\w{3} \d\d, \d{4} \d\d:\d\d:\d\d)")
+
+
+def recent_write_blocked(data: bytes, minutes: float = 15, now: float | None = None) -> int:
+    """'busy database' lines from the last `minutes` (Plex logs local time)."""
+    now = time.time() if now is None else now
+    n = 0
+    for ln in data.splitlines():
+        if not _WRITE_BLOCKED.search(ln):
+            continue
+        m = _LOG_TS.match(ln)
+        try:
+            t = time.mktime(time.strptime(m.group(1).decode(), "%b %d, %Y %H:%M:%S")) if m else None
+        except ValueError:
+            t = None
+        if t is not None and now - t <= minutes * 60:
+            n += 1
+    return n
+
+
 def sessions() -> int | None:
     """How many people are playing something right now (None = unknown)."""
     from .plexm import _get
