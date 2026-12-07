@@ -80,6 +80,14 @@ ok "copied"
 say "Installing rclone + FUSE + Plex inside Ubuntu (a few minutes)"
 in_chroot "apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y python3 >/dev/null && bash /opt/lanflix/install-linux.sh ${LANFLIX_INSTALL_ARGS:-}"
 
+# Ubuntu's clock zone = the phone's (else it runs on UTC: logs 6 h off and
+# "quiet hours" for the artwork refresh landing in the middle of the day)
+TZN=$(getprop persist.sys.timezone 2>/dev/null)
+if [ -n "$TZN" ] && [ -f "$ROOTFS/usr/share/zoneinfo/$TZN" ] && \
+   [ "$(readlink "$ROOTFS/etc/localtime" 2>/dev/null)" != "/usr/share/zoneinfo/$TZN" ]; then
+  su -c "ln -sfn '/usr/share/zoneinfo/$TZN' '$ROOTFS/etc/localtime' && echo '$TZN' > '$ROOTFS/etc/timezone'"
+  ok "clock zone: $TZN"
+fi
 if [ -n "${PLEX_DATA:-}" ]; then
   say "Plex data on $PLEX_DATA"
   set_conf PLEX_DATA "$PLEX_DATA"

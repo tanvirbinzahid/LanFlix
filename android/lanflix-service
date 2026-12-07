@@ -18,6 +18,13 @@ for m in proc sys dev dev/pts; do
 done
 grep -q " $ROOTFS/dev/shm " /proc/mounts 2>/dev/null || \
   su -c "mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'" 2>/dev/null
+# Ubuntu's clock zone = the phone's (else it runs on UTC: logs 6 h off and
+# "quiet hours" for the artwork refresh landing in the middle of the day)
+TZN=$(getprop persist.sys.timezone 2>/dev/null)
+if [ -n "$TZN" ] && [ -f "$ROOTFS/usr/share/zoneinfo/$TZN" ] && \
+   [ "$(readlink "$ROOTFS/etc/localtime" 2>/dev/null)" != "/usr/share/zoneinfo/$TZN" ]; then
+  su -c "ln -sfn '/usr/share/zoneinfo/$TZN' '$ROOTFS/etc/localtime' && echo '$TZN' > '$ROOTFS/etc/timezone'"
+fi
 # Optional: keep Plex's data on another volume (e.g. an SD card adopted as
 # internal storage). ~/.lanflix-android.conf:  PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex
 [ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
