@@ -24,7 +24,8 @@ if sys.argv[0].endswith("Plex Media Server"):      # play the Plex process: same
 PREFS = {"autoEmptyTrash": "1", "FSEventLibraryUpdatesEnabled": "1",
          "FSEventLibraryPartialScanEnabled": "1", "ScheduledLibraryUpdatesEnabled": "1",
          "ScheduledLibraryUpdateInterval": "3600", "ButlerTaskDeepMediaAnalysis": "1",
-         "ButlerTaskRefreshLibraries": "1", "ScannerLowPriority": "0"}
+         "ButlerTaskRefreshLibraries": "1", "ScannerLowPriority": "0",
+         "TranscoderCanOnlyRemuxVideo": "1"}   # a Plex app turned video conversion off
 ENUMS = {"ScheduledLibraryUpdateInterval": "900:every 15 minutes|1800:every 30 minutes|3600:hourly|"
                                            "7200:every 2 hours|21600:every 6 hours|43200:every 12 hours|"
                                            "86400:daily"}

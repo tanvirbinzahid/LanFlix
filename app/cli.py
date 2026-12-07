@@ -173,6 +173,14 @@ def cmd_doctor(_a) -> int:
                           "lanflix plex tune --apply")
             elif not plan:
                 out(OK, "Plex settings tuned for a network library")
+            # A Plex app can switch this on ("Disable video stream transcoding"); then
+            # every file the player can't take as-is fails with "This server is not
+            # powerful enough to convert video". Reported, never silently overridden.
+            remux = ph.read_prefs({"TranscoderCanOnlyRemuxVideo"}).get("TranscoderCanOnlyRemuxVideo", {})
+            if remux.get("value") == "1":
+                out(WARN, "Plex video conversion is OFF (TranscoderCanOnlyRemuxVideo=1): files your player "
+                          "can't play as-is fail with 'not powerful enough to convert video' — turn it back on: "
+                          "lanflix plex convert on")
     else:
         out(WARN, f"Plex not reachable at {plex_base_url()}")
         cause = ph.crash_cause()
@@ -331,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     px = cmd("plex", m.plex, "Plex: start/stop/restart, libraries, scan, refresh, tune, add/edit/remove, "
                              "open, trash")
-    px.add_argument("action", choices=["start", "stop", "restart", "libraries", "scan", "refresh", "tune",
+    px.add_argument("action", choices=["start", "stop", "restart", "libraries", "scan", "refresh", "tune", "convert",
                                        "add", "edit", "remove", "open", "trash", "protect-trash"])
     px.add_argument("--metadata", action="store_true",
                     help="refresh: re-fetch ALL metadata/artwork (resumed automatically after restarts)")

@@ -257,6 +257,21 @@ def plex(a) -> int:
                         "dim"))
             return result(r)
         return result(ph.issue_refresh([str(k) for k in keys], force=False))
+    if act == "convert":                        # plex convert [on|off]
+        from . import plexhealth as ph
+        from .plexm import _request
+        cur = ph.read_prefs({"TranscoderCanOnlyRemuxVideo"}).get("TranscoderCanOnlyRemuxVideo", {}).get("value")
+        if not a.args:
+            state = {"0": "on", "1": "OFF (only remux: unsupported files fail)"}.get(cur, "unknown")
+            out(OK if cur == "0" else WARN, f"Plex video conversion: {state}")
+            return 0
+        want = {"on": "0", "off": "1"}.get(a.args[0])
+        if want is None:
+            out(BAD, "usage: lanflix plex convert [on|off]")
+            return 2
+        r = _request(f"/:/prefs?TranscoderCanOnlyRemuxVideo={want}", "PUT")
+        ok = bool(r) and r.get("status") == 200
+        return result({"ok": ok, "msg": f"video conversion {a.args[0]}" if ok else (r or {}).get("error", "no answer")})
     if act == "tune":                           # plex tune [--apply]
         return _plex_tune(apply=a.apply)
     if act == "open":

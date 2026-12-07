@@ -15,6 +15,7 @@ def test_parser_has_all_commands():
                  ["cache", "--mode", "full"], ["plex", "refresh"], ["plex", "refresh", "1", "9", "--metadata"],
                  ["plex", "tune"], ["plex", "tune", "--apply"],
                  ["plex", "refresh", "--pause"], ["plex", "refresh", "--cancel"],
+                 ["plex", "convert"], ["plex", "convert", "on"],
                  ["server", "add", "ftp", "Circle", "ftp://10.0.0.1/Movies", "--user", "u"],
                  ["link", "add", "a", "A:", "/srv/media/a"], ["link", "use", "a"],
                  ["link", "edit", "a", "--rename", "b"], ["mount", "--allow-other"], ["unmount"],
