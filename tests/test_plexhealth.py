@@ -337,6 +337,9 @@ def test_blocked_writes_pause_the_refresh_until_quiet_hours(sandbox, monkeypatch
     calls = _guard_env(monkeypatch, hour=3)
     e._on_perf(_perf(sessions=1, acts_xml="<MediaContainer/>"), ST, 1300)   # 3 am but watching
     assert calls == []
+    m = ph.refresh_marker()
+    m["hold_until"] = time.time() - 1                          # the 30 min hold has passed
+    ph.save_refresh_marker(m)
     e._on_perf(_perf(sessions=0, acts_xml="<MediaContainer/>"), ST, 1400)   # 3 am, nobody
     assert calls == [("refresh", ("1", "9"), True)]
     m = ph.refresh_marker()
@@ -377,3 +380,43 @@ def test_scan_blocking_writes_is_cancelled_without_a_marker(sandbox, monkeypatch
     e, ev, _ = make_engine()
     e._on_perf(_perf(blocked=1), ST, 1000)
     assert calls == ["cancel"] and "scheduled scan simply runs again later" in ev[-1]
+
+
+def test_refresh_pauses_when_quiet_hours_end(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=6)
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    e._on_perf(_perf(), ST, 1000)                              # 06:xx: runs
+    assert calls == [] and not ph.refresh_marker().get("paused")
+    calls = _guard_env(monkeypatch, hour=7)
+    e._on_perf(_perf(), ST, 1100)                              # 07:00: window over
+    assert calls == ["cancel"] and ph.refresh_marker()["paused"] and "Quiet hours over" in ev[-1]
+    e._on_perf(_perf(acts_xml="<MediaContainer/>"), ST, 1200)  # daytime: stays paused
+    assert calls == ["cancel"]
+
+
+def test_daytime_refresh_started_by_user_is_not_paused_without_a_window_end(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=14)
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    for t in (1000, 1100, 1200):
+        e._on_perf(_perf(), ST, t)
+    assert calls == [] and not ph.refresh_marker().get("paused")
+
+
+def test_night_pause_for_playback_holds_30_min_no_flip_flop(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=2)
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    e._on_perf(_perf(blocked=1), ST, 1000)                     # 2 am, someone presses play
+    assert calls == ["cancel"]
+    e._on_perf(_perf(acts_xml="<MediaContainer/>"), ST, 1060)  # a minute later: still paused
+    assert calls == ["cancel"] and ph.refresh_marker()["paused"]
+    m = ph.refresh_marker()
+    m["hold_until"] = time.time() - 1                          # 30 min later, nobody watching
+    ph.save_refresh_marker(m)
+    e._on_perf(_perf(acts_xml="<MediaContainer/>"), ST, 3000)
+    assert calls[-1][0] == "refresh" and not ph.refresh_marker()["paused"]

@@ -72,6 +72,7 @@ REFRESH_MAX_AGE_S = (7 * 86400.0) * _S
 PRESSURE_NOTE_S = (1800.0) * _S
 WRITE_GUARD_COOLDOWN_S = (300.0) * _S     # between two cancels
 WRITE_NOTE_S = (1800.0) * _S              # repeat "writes blocked, nothing to pause"
+PAUSE_HOLD_S = (1800.0) * _S              # a pause for playback lasts at least this long
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -124,6 +125,7 @@ class Engine:
         self._logtail = LogTail()             # Plex log: "busy database" = writes failing
         self._guard_next = 0.0
         self._write_note: float | None = None
+        self._was_heavy: bool | None = None   # inside plex_heavy_hours at the last check
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -447,7 +449,8 @@ class Engine:
         busy = ph.summarize(acts)
         r = ph.cancel_refresh()
         if m:
-            m.update(paused=True, quiet_since=None, pauses=int(m.get("pauses", 0)) + 1)
+            m.update(paused=True, quiet_since=None, pauses=int(m.get("pauses", 0)) + 1,
+                     hold_until=time.time() + PAUSE_HOLD_S)   # even at night: someone is watching
             ph.save_refresh_marker(m)
         hours = str(load().get("plex_heavy_hours", "1-7"))
         later = ("it continues when nobody is watching" if hours == "any"
@@ -466,14 +469,23 @@ class Engine:
             ph.save_refresh_marker(None)
             self.event("Metadata refresh: gave up after 7 days")
             return
+        hours = str(load().get("plex_heavy_hours", "1-7"))
+        heavy = ph.in_heavy_hours(hours, time.localtime(wall).tm_hour)
+        was, self._was_heavy = self._was_heavy, heavy
+        if was and not heavy and hours != "any" and not m.get("paused"):
+            r = ph.cancel_refresh()
+            m.update(paused=True, quiet_since=None)
+            ph.save_refresh_marker(m)
+            self.event(f"Quiet hours over - paused the metadata/artwork refresh until tonight, so "
+                       f"daytime playback isn't slowed ({r['msg']})")
+            return
         if m.get("paused"):
             # wait for the quiet hours and an empty house; a restart changes nothing
             self._plex_back = False
-            hours = str(load().get("plex_heavy_hours", "1-7"))
-            if (watching == 0 and st["mount"]["healthy"]
-                    and ph.in_heavy_hours(hours, time.localtime(wall).tm_hour)):
+            if (watching == 0 and st["mount"]["healthy"] and heavy
+                    and wall >= float(m.get("hold_until", 0))):
                 r = ph.issue_refresh([str(k) for k in m.get("sections", [])], force=True)
-                m.update(paused=False, issued=wall, quiet_since=None)
+                m.update(paused=False, issued=wall, quiet_since=None, hold_until=0)
                 self.event(f"Nobody watching - continued the paused metadata/artwork refresh ({r['msg']})")
             ph.save_refresh_marker(m)
             return

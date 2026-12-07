@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# lanflix-netwatch start|stop|status|_loop — keeps the phone's Wi-Fi fit for a server.
+# lanflix-netwatch start|stop|status|check|_loop — keeps the phone's Wi-Fi fit for a server.
 #   * Android turns Wi-Fi power saving back ON after every reconnect; with the
 #     screen off that drops/delays packets to Plex. Turned off every minute.
 #   * The Wi-Fi gets stuck (router unreachable for 5 checks in a row): toggle it
@@ -10,6 +10,9 @@ PIDF=$HOME/.lanflix-netwatch.pid
 LOG=$HOME/.lanflix-netwatch.log
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $*" >> "$LOG"; }
 alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+# Android keeps the Wi-Fi default route in its own table ("table wlan0"),
+# so plain `ip route` doesn't show it.
+gateway() { su -c "ip route show table all" 2>/dev/null | awk '/^default via [0-9.]+ dev wlan0/{print $3; exit}'; }
 
 case "${1:-status}" in
   start)
@@ -18,6 +21,11 @@ case "${1:-status}" in
     echo $! > "$PIDF"; echo "netwatch started" ;;
   stop)
     alive && kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; echo "netwatch stopped" ;;
+  check)                                  # one pass, printed (nothing is changed)
+    gw=$(gateway)
+    echo "router: ${gw:-NOT FOUND}"
+    [ -n "$gw" ] && { ping -c 3 -W 3 "$gw" >/dev/null 2>&1 && echo "router answers" || echo "router NOT answering"; }
+    echo "$(su -c "iw dev wlan0 get power_save" 2>&1)" ;;
   status)
     alive && echo "netwatch running (pid $(cat "$PIDF"))" || echo "netwatch not running"
     tail -n 5 "$LOG" 2>/dev/null ;;
@@ -28,7 +36,7 @@ case "${1:-status}" in
     while :; do
       ps=$(su -c "iw dev wlan0 get power_save" 2>/dev/null)
       case "$ps" in *": on"*) su -c "iw dev wlan0 set power_save off" && log "Wi-Fi power saving was back on - turned it off" ;; esac
-      gw=$(su -c "ip route show dev wlan0" 2>/dev/null | awk '/default/{print $3; exit}')
+      gw=$(gateway)
       if [ -n "$gw" ] && ping -c 3 -W 3 "$gw" >/dev/null 2>&1; then
         [ $fails -ge 3 ] && log "Wi-Fi ok again (router $gw answers)"
         fails=0
@@ -44,5 +52,5 @@ case "${1:-status}" in
       fi
       sleep 60
     done ;;
-  *) echo "usage: lanflix-netwatch start|stop|status" >&2; exit 2 ;;
+  *) echo "usage: lanflix-netwatch start|stop|status|check" >&2; exit 2 ;;
 esac
