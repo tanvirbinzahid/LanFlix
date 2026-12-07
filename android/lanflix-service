@@ -8,6 +8,11 @@ CHROOT=/data/data/com.termux/files/usr/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/s
 UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ACTION=${1:-status}
 case "$ACTION" in start|restart) command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock ;; esac
+# Android side: Wi-Fi power saving off + stuck Wi-Fi reset (see lanflix-netwatch)
+NW=$HOME/lanflix-netwatch
+if [ -f "$NW" ]; then
+  case "$ACTION" in start|restart) sh "$NW" start >/dev/null ;; stop) sh "$NW" stop >/dev/null ;; esac
+fi
 for m in proc sys dev dev/pts; do
   grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
 done

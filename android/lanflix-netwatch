@@ -1,0 +1,48 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# lanflix-netwatch start|stop|status|_loop — keeps the phone's Wi-Fi fit for a server.
+#   * Android turns Wi-Fi power saving back ON after every reconnect; with the
+#     screen off that drops/delays packets to Plex. Turned off every minute.
+#   * The Wi-Fi gets stuck (router unreachable for 5 checks in a row): toggle it
+#     off/on, at most once per 30 min. Everything goes to ~/.lanflix-netwatch.log.
+# Started/stopped by ~/lanflix-service. Needs root (su).
+set -u
+PIDF=$HOME/.lanflix-netwatch.pid
+LOG=$HOME/.lanflix-netwatch.log
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $*" >> "$LOG"; }
+alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+
+case "${1:-status}" in
+  start)
+    alive && exit 0
+    nohup sh "$0" _loop >/dev/null 2>&1 &
+    echo $! > "$PIDF"; echo "netwatch started" ;;
+  stop)
+    alive && kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; echo "netwatch stopped" ;;
+  status)
+    alive && echo "netwatch running (pid $(cat "$PIDF"))" || echo "netwatch not running"
+    tail -n 5 "$LOG" 2>/dev/null ;;
+  _loop)
+    [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 200000 ] && tail -n 300 "$LOG" > "$LOG.1" && mv "$LOG.1" "$LOG"
+    log "netwatch running"
+    fails=0; last_reset=0
+    while :; do
+      ps=$(su -c "iw dev wlan0 get power_save" 2>/dev/null)
+      case "$ps" in *": on"*) su -c "iw dev wlan0 set power_save off" && log "Wi-Fi power saving was back on - turned it off" ;; esac
+      gw=$(su -c "ip route show dev wlan0" 2>/dev/null | awk '/default/{print $3; exit}')
+      if [ -n "$gw" ] && ping -c 3 -W 3 "$gw" >/dev/null 2>&1; then
+        [ $fails -ge 3 ] && log "Wi-Fi ok again (router $gw answers)"
+        fails=0
+      else
+        fails=$((fails + 1))
+        [ $fails -eq 3 ] && log "router ${gw:-?} not answering (3 checks)"
+        now=$(date +%s)
+        if [ $fails -ge 5 ] && [ $((now - last_reset)) -ge 1800 ]; then
+          log "Wi-Fi stuck - turning it off and on"
+          su -c "svc wifi disable; sleep 6; svc wifi enable"
+          last_reset=$now; fails=0; sleep 30
+        fi
+      fi
+      sleep 60
+    done ;;
+  *) echo "usage: lanflix-netwatch start|stop|status" >&2; exit 2 ;;
+esac

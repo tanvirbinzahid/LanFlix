@@ -179,6 +179,7 @@ log (`~/lanflix logs events`, also on the dashboard).
 | Starting playback fails ("An error occurred loading items to play") because a refresh or scan holds Plex's database (its log says "busy database"), or someone starts watching during the artwork refresh | pauses the refresh/scan right away, so playback works. The artwork refresh continues between 01:00 and 07:00 when nobody is watching (`~/lanflix settings set plex_heavy_hours any\|0-6\|1-7\|2-8\|3-9\|23-7`) |
 | A metadata/artwork refresh was interrupted by a restart | starts it again, until Plex reports it finished. Start one with `~/lanflix plex refresh --metadata` |
 | The phone is short of memory (thrashing, no swap) | reports it |
+| Android turned Wi-Fi power saving back on (it does after every reconnect; with the screen off it drops packets to Plex), or the Wi-Fi is stuck (router unreachable 5 min) | `~/lanflix-netwatch`, started by `lanflix-service`: power saving off every minute; a stuck Wi-Fi is turned off and on (at most every 30 min). Log: `~/lanflix-netwatch status` |
 | The watcher itself crashed | `lanflix-service` starts it again (backoff 5 s → 5 min) |
 
 If **you** stop Plex (`~/lanflix plex stop`), it stays stopped until `~/lanflix plex start`.
@@ -211,6 +212,7 @@ and Plex data are kept. Updating Ubuntu itself: `~/ubuntu-shell`, then
 | Phone runs out of memory | Big library refreshes on 3–4 GB phones need swap. Add a swap file (needs root): `su -c "dd if=/dev/zero of=/data/lanflix.swap bs=1M count=4096 && chmod 600 /data/lanflix.swap && mkswap /data/lanflix.swap && swapon /data/lanflix.swap"`. Create it in a quiet moment; writing gigabytes at once can stall a busy phone. |
 | `lanflix local` says Plex can't read `/mnt/phone` | `~/lanflix plex restart` (Plex picks up its new permission on restart). |
 | "Playback Error - An error occurred loading items to play" | `~/lanflix doctor` → "Plex database writes: FAILING" means a refresh/scan is blocking them. The watcher pauses it within a minute; to do it right away: `~/lanflix plex refresh --pause` |
+| Plex works on and off from TVs/phones; `ping` to the phone loses packets | Usually the Wi-Fi channel, not the phone. Check `su -c "cmd wifi status" \| grep -E "Frequency\|TxPacketsPerSecond"`: many *retried* vs *successful* packets on 2437 MHz means a crowded 2.4 GHz channel. Fixes, best first: a USB-C Ethernet adapter, the phone near the router on 5 GHz, or another 2.4 GHz channel (1 or 11) in the router. |
 | Plex is slow, but the database is already on internal storage | `~/lanflix doctor` says what Plex is busy with. Scans and artwork downloads slow it down while they run; `~/lanflix plex tune --apply` stops the hourly full rescans. |
 | Plex is slow to open pages (10 s+) | The database is on an SD card: move it to internal storage with `PLEX_DB` (section 2). |
 | "Plex database PLEX_DB=… could not be attached" | The folder in `~/.lanflix-android.conf` is missing or empty. Restore it, or remove the `PLEX_DB=` line to go back to the database on PLEX_DATA. |
