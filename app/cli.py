@@ -179,9 +179,8 @@ def cmd_doctor(_a) -> int:
             # powerful enough to convert video". Reported, never silently overridden.
             remux = ph.read_prefs({"TranscoderCanOnlyRemuxVideo"}).get("TranscoderCanOnlyRemuxVideo", {})
             if remux.get("value") == "1":
-                out(WARN, "Plex video conversion is OFF (TranscoderCanOnlyRemuxVideo=1): files your player "
-                          "can't play as-is fail with 'not powerful enough to convert video' — turn it back on: "
-                          "lanflix plex convert on")
+                out(OK, "Plex video conversion: off (direct play only) - files a player can't take as-is "
+                        "show 'not powerful enough to convert video'; lanflix plex convert on|off")
     else:
         out(WARN, f"Plex not reachable at {plex_base_url()}")
         cause = ph.crash_cause()

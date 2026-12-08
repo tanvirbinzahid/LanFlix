@@ -15,12 +15,12 @@ grep -q "pref ButlerTaskDeepMediaAnalysis=0" /tmp/plex-calls && ok "nightly deep
 grep -q "pref FSEventLibraryUpdatesEnabled=0" /tmp/plex-calls && ok "file-change scans turned off" || no "file-change scans turned off"
 $L plex tune >/tmp/out; has "plex tune: already tuned afterwards" "already tuned"
 $L doctor >/tmp/out; has "doctor: Plex responsiveness fast" "responsiveness: fast"
-has "doctor warns: video conversion off" "video conversion is OFF"
+has "doctor reports: video conversion off" "video conversion: off"
 grep -q "pref TranscoderCanOnlyRemuxVideo" /tmp/plex-calls && no "tuning must not touch the conversion switch" || ok "tuning leaves the conversion switch alone"
 chk "plex convert on" $L plex convert on
 grep -q "pref TranscoderCanOnlyRemuxVideo=0" /tmp/plex-calls && ok "video conversion switched back on" || no "video conversion switched back on"
 $L plex convert >/tmp/out; has "plex convert shows on" "conversion: on"
-$L doctor >/tmp/out; grep -q "video conversion is OFF" /tmp/out && no "doctor still warns after convert on" || ok "doctor quiet once conversion is on"
+$L doctor >/tmp/out; grep -q "video conversion: off" /tmp/out && no "doctor still says off after convert on" || ok "doctor quiet once conversion is on"
 cat > /tmp/fake-activities.xml <<'XML'
 <MediaContainer size="2"><Activity uuid="s1" type="library.update.section" title="Scanning TV SERIES" subtitle="Stargate" progress="75"><Context librarySectionID="2"/></Activity><Activity uuid="m1" type="library.update.item.metadata" title="Updating Metadata" subtitle="Dune" progress="49"></Activity></MediaContainer>
 XML
