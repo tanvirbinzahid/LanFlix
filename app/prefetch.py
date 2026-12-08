@@ -35,6 +35,7 @@ MIN_AHEAD = 32 << 20
 NEXT_EP_AT = 0.80               # warm the next episode after 80 % of this one
 NEXT_EP_BYTES = 48 << 20
 SLOW_WINDOW_S = 45.0            # judge "too slow" over this much reading
+REFUSED_AGAIN_S = 600.0         # handle a refused item at most every 10 min
 AHEAD_SECONDS = {"off": 0, "2m": 120, "5m": 300, "10m": 600, "20m": 1200}
 
 
@@ -129,6 +130,8 @@ class Prefetcher:
         self._thread: threading.Thread | None = None
         self.files: dict[str, dict] = {}       # plex file -> {next, t0, bytes, slow_said, ...}
         self.warmed: set[str] = set()
+        self._log = None                       # own Plex-log reader for refused plays
+        self._refused: dict[str, float] = {}   # ratingKey -> when handled
 
     # lifecycle
     def start(self) -> None:
@@ -169,7 +172,24 @@ class Prefetcher:
             return None
         return parse_sessions(r["body"])
 
+    def fix_refused(self) -> None:
+        """A play refused because it would need video conversion: fix what can be
+        fixed (picture subtitles -> off) within seconds, explain the rest."""
+        from . import plexhealth as ph
+        if self._log is None:
+            self._log = ph.LogTail()
+        now = time.monotonic()
+        for key in ph.refused_plays(self._log.read_new()):
+            if now - self._refused.get(key, -1e18) < REFUSED_AGAIN_S:
+                continue
+            self._refused[key] = now
+            self.event(ph.refused_message(ph.fix_refused_play(key)))
+
     def tick(self) -> None:
+        try:
+            self.fix_refused()
+        except Exception as e:                        # never block the prefetch
+            self.event(f"Refused-play check failed (continuing): {e}")
         cfg = self.settings()
         sess = self.fetch_sessions() if cfg else None
         if not cfg or sess is None:

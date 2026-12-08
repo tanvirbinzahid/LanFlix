@@ -25,7 +25,9 @@ PREFS = {"autoEmptyTrash": "1", "FSEventLibraryUpdatesEnabled": "1",
          "FSEventLibraryPartialScanEnabled": "1", "ScheduledLibraryUpdatesEnabled": "1",
          "ScheduledLibraryUpdateInterval": "3600", "ButlerTaskDeepMediaAnalysis": "1",
          "ButlerTaskRefreshLibraries": "1", "ScannerLowPriority": "0",
-         "TranscoderCanOnlyRemuxVideo": "1"}   # a Plex app turned video conversion off
+         "TranscoderCanOnlyRemuxVideo": "1",   # a Plex app turned video conversion off
+         "logDebug": "0"}
+SUBS_OFF = set()                         # part ids whose subtitles were switched off
 ENUMS = {"ScheduledLibraryUpdateInterval": "900:every 15 minutes|1800:every 30 minutes|3600:hourly|"
                                            "7200:every 2 hours|21600:every 6 hours|43200:every 12 hours|"
                                            "86400:daily"}
@@ -69,6 +71,11 @@ class H(BaseHTTPRequestHandler):
         p, _ = self._req()
         if p is None:
             return
+        if p == "/library/metadata/879074":   # Baby (2015): 1080p h264 + auto-selected PGS subs
+            sel = "" if "1596640" in SUBS_OFF else ' selected="1"'
+            return self._xml('<MediaContainer><Video ratingKey="879074" title="Baby" year="2015"><Media>'
+                             '<Part id="1596640"><Stream streamType="1" codec="h264" height="816"/>'
+                             f'<Stream streamType="3" codec="pgs"{sel}/></Part></Media></Video></MediaContainer>')
         if p == "/status/sessions":
             try:
                 return self._xml(open("/tmp/fake-sessions.xml").read())
@@ -132,6 +139,10 @@ class H(BaseHTTPRequestHandler):
                     note("trash off" if (k, v[0]) == ("autoEmptyTrash", "0") else f"pref {k}={v[0]}")
             return self._xml("<ok/>")
         k = p.rsplit("/", 1)[-1]
+        if p.startswith("/library/parts/") and q.get("subtitleStreamID") == ["0"]:
+            SUBS_OFF.add(k)
+            note(f"subs off part {k}")
+            return self._xml("<ok/>")
         if p.startswith("/library/sections/") and k in STATE["sections"]:
             s = STATE["sections"][k]
             s["title"] = q.get("name", [s["title"]])[0]

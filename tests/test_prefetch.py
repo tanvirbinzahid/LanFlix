@@ -96,3 +96,25 @@ def test_read_tuning_args():
     assert rclone.read_tuning_args(full, (1, 60)) == ["--vfs-read-ahead", "256M"]      # too old for streams
     assert rclone.read_tuning_args(dict(full, vfs_cache_mode="minimal"), (1, 76))[-1] == "8M"
     assert rclone.read_tuning_args(dict(full, read_streams="0", read_ahead="0"), (1, 76)) == []
+
+
+def test_refused_play_fixed_once_per_item(tmp_path, monkeypatch):
+    from app import plexhealth as ph
+    log = tmp_path / "pms.log"
+    log.write_bytes(b"old\n")
+    p = pf.Prefetcher()
+    events = []
+    p.event = events.append
+    p._log = ph.LogTail(path=log)
+    p._log.read_new()                                            # positioned at the end
+    fixed = []
+    monkeypatch.setattr(ph, "fix_refused_play", lambda k: fixed.append(k) or {"title": "Baby (2015)", "fixed": True, "why": "subs:pgs"})
+    line = (b"x Reached Decision id=879074 codes=(General=2000,Neither direct play nor conversion is available. "
+            b"Transcode=4010,The server has reached its configured limit for maximum simultaneous video transcodes.)\n")
+    with open(log, "ab") as f:
+        f.write(line)
+    p.fix_refused()
+    with open(log, "ab") as f:
+        f.write(line)
+    p.fix_refused()                                              # same item again within 10 min: once
+    assert fixed == ["879074"] and len(events) == 1 and "Baby (2015)" in events[0]

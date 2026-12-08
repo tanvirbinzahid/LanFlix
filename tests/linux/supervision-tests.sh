@@ -75,6 +75,11 @@ grep -q "cancel /library/sections/all/refresh" /tmp/plex-calls && ok "Plex was t
 grep -q '"paused": true' "$LANFLIX_HOME/plex-refresh.json" && ok "refresh kept, marked paused (continues at night)" || no "refresh marked paused"
 $L doctor >/tmp/out; has "doctor: writes failing" "FAILING"; has "doctor: refresh paused" "paused so playback works"
 rm -f /tmp/fake-activities.xml
+# a play refused because conversion is off (picture subtitles) -> fixed within seconds
+echo "$(LC_ALL=C date '+%b %d, %Y %H:%M:%S').571 [5] DEBUG - [Req#23b3/Transcode] Streaming Resource: Reached Decision id=879074 codes=(General=2000,Neither direct play nor conversion is available. Direct Play=3000,App cannot direct play this item. Transcode=4010,This item cannot be played at this time. The server has reached its configured limit for maximum simultaneous video transcodes.)" >> "$PLOG/Plex Media Server.log"
+waitfor 'grep -q "Baby (2015) was refused: its PGS picture subtitles .*Switched its subtitles off - press play again" "$LANFLIX_HOME/events.log"' 20 && ok "refused play (picture subtitles) explained + fixed within seconds" || { no "refused play fixed"; tail -4 "$LANFLIX_HOME/events.log"; }
+grep -q "subs off part 1596640" /tmp/plex-calls && ok "Plex told: subtitles off for that item" || no "Plex told: subtitles off"
+grep -q "pref logDebug=1" /tmp/plex-calls && ok "tuning keeps Plex's decision log on (logDebug=1)" || no "logDebug tuned"
 $L plex refresh --cancel >/dev/null; [ -f "$LANFLIX_HOME/plex-refresh.json" ] && no "refresh --cancel forgets it" || ok "refresh --cancel forgets it"
 $L plex stop >/dev/null 2>&1
 sleep 12

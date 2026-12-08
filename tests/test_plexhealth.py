@@ -466,3 +466,41 @@ def test_no_drain_in_quiet_hours_or_when_not_owning_plex(sandbox, monkeypatch):
         e._on_perf(_perf(sessions=0), ST, clock[0])
         clock[0] += eng_mod.DRAIN_GRACE_S + 1
     assert act == []                                            # 3 am: the refresh is allowed to run
+
+
+REFUSED_LOG = (b"Dec 08, 2026 14:49:30.571 [5] DEBUG - [Req#23b3/Transcode] Streaming Resource: Reached Decision "
+               b"id=879074 codes=(General=2000,Neither direct play nor conversion is available. Direct Play=3000,"
+               b"App cannot direct play this item. Direct play is disabled. Transcode=4010,This item cannot be "
+               b"played at this time. The server has reached its configured limit for maximum simultaneous video "
+               b"transcodes.)\n"
+               b"Dec 08, 2026 14:49:30.636 [5] DEBUG - [Req#23bd/Transcode] Streaming Resource: Reached Decision "
+               b"id=933347 codes=(General=1001,Direct play not available; Conversion OK.)\n")
+ITEM = """<MediaContainer><Video ratingKey="879074" title="Baby" year="2015"><Media><Part id="1596640">
+<Stream streamType="1" codec="h264" height="816"/><Stream streamType="2" codec="ac3" selected="1"/>
+<Stream streamType="3" codec="pgs" selected="1"/></Part></Media></Video></MediaContainer>"""
+
+
+def test_refused_plays_only_the_refused_decisions():
+    assert ph.refused_plays(REFUSED_LOG) == ["879074"]
+    assert ph.refused_plays(REFUSED_LOG * 2) == ["879074"]
+    assert ph.refused_plays(b"nothing") == []
+
+
+def test_fix_refused_play_turns_picture_subtitles_off(monkeypatch):
+    from app import plexm
+    calls = []
+    monkeypatch.setattr(plexm, "_get", lambda p, timeout=8: {"status": 200, "body": ITEM})
+    monkeypatch.setattr(plexm, "_request", lambda p, m="GET", timeout=15: calls.append((m, p)) or {"status": 200})
+    r = ph.fix_refused_play("879074")
+    assert r == {"title": "Baby (2015)", "fixed": True, "why": "subs:pgs"}
+    assert calls == [("PUT", "/library/parts/1596640?subtitleStreamID=0&allParts=1")]
+    assert "Switched its subtitles off - press play again" in ph.refused_message(r)
+    calls.clear()                                                # text subs / none: video is the cause
+    monkeypatch.setattr(plexm, "_get", lambda p, timeout=8: {"status": 200, "body": ITEM.replace('codec="pgs"', 'codec="srt"')})
+    r = ph.fix_refused_play("879074")
+    assert r["fixed"] is False and r["why"] == "video:h264 816p" and calls == []
+    assert "can't take its video (h264 816p)" in ph.refused_message(r)
+
+
+def test_tuning_keeps_plex_debug_log_for_decisions():
+    assert ph.tuning_targets(43200)["logDebug"] == "1"

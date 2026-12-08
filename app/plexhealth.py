@@ -265,6 +265,82 @@ def crash_cause(log_path=None, max_bytes: int = 65536) -> str:
     return ""
 
 
+# ── plays refused because video conversion is off ───────────────────────
+# With TranscoderCanOnlyRemuxVideo=1 Plex refuses anything that would need the
+# video re-encoded. The commonest cause (seen 2026-12-08, "Baby (2015)" in Plex
+# Web): picture subtitles (PGS/VobSub) chosen automatically - a browser can't
+# overlay them, so Plex would have to burn them into the video. Storing
+# "subtitles off" for that item makes the same play a cheap copy. Plex logs the
+# decision only with debug logging (its default; see tuning_targets).
+_REFUSED = re.compile(rb"Reached Decision id=(\d+) codes=\(General=2000,[^\n]*?"
+                      rb"maximum simultaneous video transcodes")
+IMAGE_SUBS = {"pgs", "hdmv_pgs_subtitle", "vobsub", "dvd_subtitle", "dvb_subtitle", "dvbsub"}
+
+
+def refused_plays(data: bytes) -> list[str]:
+    """ratingKeys of plays Plex refused for lack of video conversion (in order, unique)."""
+    out: list[str] = []
+    for m in _REFUSED.finditer(data):
+        k = m.group(1).decode()
+        if k not in out:
+            out.append(k)
+    return out
+
+
+def parse_item(xml_text: str) -> dict:
+    """Title, part id, the auto-selected subtitle and the video format of an item."""
+    info = {"title": "", "part": None, "sub_codec": None, "vcodec": "", "height": ""}
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return info
+    v = root.find("Video")
+    if v is None:
+        return info
+    t, y = v.attrib.get("title", ""), v.attrib.get("year", "")
+    if v.attrib.get("grandparentTitle"):
+        t = f"{v.attrib['grandparentTitle']} - {t}"
+    info["title"] = f"{t} ({y})" if y else t
+    part = v.find("Media/Part")
+    if part is None:
+        return info
+    info["part"] = part.attrib.get("id")
+    for s in part.iter("Stream"):
+        st, codec = s.attrib.get("streamType"), s.attrib.get("codec", "")
+        if st == "1" and not info["vcodec"]:
+            info["vcodec"], info["height"] = codec, s.attrib.get("height", "")
+        if st == "3" and s.attrib.get("selected") == "1":
+            info["sub_codec"] = codec
+    return info
+
+
+def fix_refused_play(key: str) -> dict:
+    """Turn off auto-selected picture subtitles for this item. Returns
+    {'title', 'fixed', 'why'}: why = 'subs:<codec>' or 'video:<codec> <h>p'."""
+    from .plexm import _get, _request
+    r = _get(f"/library/metadata/{key}", timeout=10)
+    if not r or r.get("status") != 200:
+        return {"title": f"item {key}", "fixed": False, "why": "unknown"}
+    i = parse_item(r.get("body", ""))
+    if i["sub_codec"] in IMAGE_SUBS and i["part"]:
+        p = _request(f"/library/parts/{i['part']}?subtitleStreamID=0&allParts=1", "PUT", timeout=15)
+        return {"title": i["title"], "fixed": bool(p and p.get("status") == 200),
+                "why": f"subs:{i['sub_codec']}"}
+    return {"title": i["title"], "fixed": False, "why": f"video:{i['vcodec']} {i['height']}p"}
+
+
+def refused_message(r: dict) -> str:
+    if r["why"].startswith("subs:"):
+        codec = r["why"][5:].upper()
+        if r["fixed"]:
+            return (f"{r['title']} was refused: its {codec} picture subtitles would need the video "
+                    "converted (off on this phone). Switched its subtitles off - press play again; "
+                    "pick a text subtitle (SRT) if you need one")
+        return f"{r['title']} was refused ({codec} picture subtitles) and switching them off failed"
+    return (f"{r['title']} was refused: the player can't take its video ({r['why'][6:]}) as-is and "
+            "video conversion is off - play it in an app that supports it, or another copy")
+
+
 # ── tuning for libraries on a network mount ──────────────────────────────
 def tuning_targets(scan_interval_s: int) -> dict[str, str]:
     """Plex settings that make a network-mounted library behave.
@@ -277,13 +353,16 @@ def tuning_targets(scan_interval_s: int) -> dict[str, str]:
         night (downloads entire movies, churns the stream cache).
     ButlerTaskRefreshLibraries      another full rescan every night (default off).
     ScannerLowPriority              scans yield to playback/browsing.
+    logDebug                        Plex's default; its playback decisions are
+        only logged with it, and LANflix reads them to fix refused plays.
     """
     return {"ScheduledLibraryUpdateInterval": str(int(scan_interval_s)),
             "FSEventLibraryUpdatesEnabled": "0",
             "FSEventLibraryPartialScanEnabled": "0",
             "ButlerTaskDeepMediaAnalysis": "0",
             "ButlerTaskRefreshLibraries": "0",
-            "ScannerLowPriority": "1"}
+            "ScannerLowPriority": "1",
+            "logDebug": "1"}
 
 
 def read_prefs(ids) -> dict[str, dict]:
