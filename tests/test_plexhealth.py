@@ -430,3 +430,39 @@ def test_recent_write_blocked_counts_only_fresh_lines():
             b"Dec 07, 2026 23:39:59.900 [1] ERROR - something else\n")
     assert ph.recent_write_blocked(data, minutes=15, now=now) == 2
     assert ph.count_write_blocked(data) == 3
+
+
+def test_paused_refresh_still_running_is_drained_by_restart_only_when_nobody_watches(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=11)
+    monkeypatch.setattr(ph, "user_stopped", lambda: False)
+    from app import rclone
+    monkeypatch.setattr(rclone.RcloneManager, "mount_healthy", staticmethod(lambda: True))
+    clock = [5000.0]
+    monkeypatch.setattr(eng_mod.time, "monotonic", lambda: clock[0])
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0, "paused": True})
+    e, ev, act = make_engine(manage_plex=True)
+    e._on_perf(_perf(sessions=1), ST, clock[0])                 # queue still running, someone watching
+    clock[0] += eng_mod.DRAIN_GRACE_S + 1
+    e._on_perf(_perf(sessions=1), ST, clock[0])
+    assert act == []                                            # never interrupt a stream
+    e._on_perf(_perf(sessions=0), ST, clock[0])                 # nobody now
+    assert act == ["plex_drain"] and "clear its queue" in ev[-1]
+    clock[0] += eng_mod.DRAIN_GRACE_S + 1
+    e._on_perf(_perf(sessions=0), ST, clock[0])
+    e._on_perf(_perf(sessions=0), ST, clock[0])
+    assert act == ["plex_drain"]                                # at most once an hour
+    assert calls == []                                          # refresh stays paused
+
+
+def test_no_drain_in_quiet_hours_or_when_not_owning_plex(sandbox, monkeypatch):
+    _guard_env(monkeypatch, hour=3)
+    clock = [5000.0]
+    monkeypatch.setattr(eng_mod.time, "monotonic", lambda: clock[0])
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0, "paused": True, "hold_until": time.time() + 999})
+    e, ev, act = make_engine(manage_plex=True)
+    for _ in range(3):
+        e._on_perf(_perf(sessions=0), ST, clock[0])
+        clock[0] += eng_mod.DRAIN_GRACE_S + 1
+    assert act == []                                            # 3 am: the refresh is allowed to run

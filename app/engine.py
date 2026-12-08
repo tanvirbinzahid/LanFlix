@@ -73,6 +73,8 @@ PRESSURE_NOTE_S = (1800.0) * _S
 WRITE_GUARD_COOLDOWN_S = (300.0) * _S     # between two cancels
 WRITE_NOTE_S = (1800.0) * _S              # repeat "writes blocked, nothing to pause"
 PAUSE_HOLD_S = (1800.0) * _S              # a pause for playback lasts at least this long
+DRAIN_GRACE_S = (600.0) * _S              # queued metadata still running this long after a pause
+DRAIN_EVERY_S = (3600.0) * _S             # at most one queue-clearing restart per hour
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -126,6 +128,7 @@ class Engine:
         self._guard_next = 0.0
         self._write_note: float | None = None
         self._was_heavy: bool | None = None   # inside plex_heavy_hours at the last check
+        self._drain = {"since": None, "last": -1e18}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -480,6 +483,7 @@ class Engine:
                        f"daytime playback isn't slowed ({r['msg']})")
             return
         if m.get("paused"):
+            self._drain_queue(acts, watching, heavy)
             # wait for the quiet hours and an empty house; a restart changes nothing
             self._plex_back = False
             if (watching == 0 and st["mount"]["healthy"] and heavy
@@ -504,6 +508,31 @@ class Engine:
                 self.event("Metadata/artwork refresh finished")
                 return
         ph.save_refresh_marker(m)
+
+    def _drain_queue(self, acts: list, watching: int | None, heavy: bool) -> None:
+        """Cancelling a refresh only stops NEW work: items Plex already queued keep
+        downloading for hours (seen 2026-12-08: 07:00 pause, still updating at
+        11:53; the phone read a movie at 0.2 MB/s, 1.0 MB/s once Plex restarted
+        and dropped the queue). So when a paused refresh keeps running, restart
+        Plex - only while nobody is watching, at most once an hour."""
+        from . import plexhealth as ph
+        d, now = self._drain, time.monotonic()
+        if heavy or not ph.metadata_active(acts):
+            d["since"] = None
+            return
+        d["since"] = d["since"] or now
+        if (watching != 0 or now - d["since"] < DRAIN_GRACE_S or now - d["last"] < DRAIN_EVERY_S
+                or self._busy or ph.user_stopped() or not self.manage_plex):
+            return
+        from .plexm import PlexManager
+        from .rclone import RcloneManager
+        if not RcloneManager.mount_healthy():
+            return
+        d.update(last=now, since=None)
+        self.event(f"Plex kept downloading metadata after the refresh was paused ({ph.summarize(acts)}) "
+                   "- restarted Plex while nobody is watching to clear its queue; the refresh "
+                   "continues tonight")
+        self.run_action("plex_drain", PlexManager.restart)
 
     def _pressure_check(self, now: float) -> None:
         from .plexhealth import pressure_problem
