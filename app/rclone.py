@@ -142,6 +142,29 @@ def parse_mount_cmdline(cmd: str) -> dict | None:
     return {"remote": remote, "target": target}
 
 
+def rclone_version_tuple() -> tuple[int, int]:
+    """(1, 76) from `rclone version`; (0, 0) when unknown."""
+    import re
+    m = re.search(r"v(\d+)\.(\d+)", RcloneManager.version() or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def read_tuning_args(s: dict, version: tuple[int, int]) -> list[str]:
+    """Parallel chunk downloads + disk read-ahead (mirrored in start-rclone-mount.ps1).
+
+    --vfs-read-chunk-streams needs rclone 1.64+; an older rclone would refuse
+    the whole mount over an unknown flag, so it is left out there.
+    --vfs-read-ahead only means something with the full disk cache."""
+    out: list[str] = []
+    streams = str(s.get("read_streams", "4"))
+    if streams in ("2", "4", "8") and version >= (1, 64):
+        out += ["--vfs-read-chunk-streams", streams, "--vfs-read-chunk-size", "8M"]
+    ahead = str(s.get("read_ahead", "256M"))
+    if ahead != "0" and str(s.get("vfs_cache_mode", "minimal")) == "full":
+        out += ["--vfs-read-ahead", ahead]
+    return out
+
+
 def build_mount_args(settings: dict | None = None) -> list[str]:
     """rclone mount arguments derived from settings.json + the active link.
 
@@ -167,6 +190,7 @@ def build_mount_args(settings: dict | None = None) -> list[str]:
         "--cache-dir", str(CACHE_DIR),
         "--buffer-size", str(s.get("buffer_size", "16M")),
     ]
+    args.extend(read_tuning_args(s, rclone_version_tuple()))
     if os.name != "nt" and (s.get("allow_other") or os.environ.get("LANFLIX_ALLOW_OTHER")):
         args.append("--allow-other")      # let the 'plex' user read the FUSE mount
     bw = str(s.get("bwlimit", "off"))

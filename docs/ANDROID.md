@@ -180,6 +180,7 @@ log (`~/lanflix logs events`, also on the dashboard).
 | A metadata/artwork refresh was interrupted by a restart | starts it again, until Plex reports it finished. Start one with `~/lanflix plex refresh --metadata` |
 | The phone is short of memory (thrashing, no swap) | reports it |
 | Android turned Wi-Fi power saving back on (it does after every reconnect; with the screen off it drops packets to Plex), or the Wi-Fi is stuck (router unreachable 5 min) | `~/lanflix-netwatch`, started by `lanflix-service`: power saving off every minute; a stuck Wi-Fi is turned off and on (at most every 30 min). Log: `~/lanflix-netwatch status` |
+| Someone presses play (any player) | reads the video ahead of the viewer into the rclone cache (5 min of its bitrate; follows seeks, warms the next episode near the end of one). rclone pulls with 4 parallel chunk streams + 256M disk read-ahead. If the source can't keep up, the event log says so with the numbers. `~/lanflix streams` shows how far ahead it is. Settings: `prefetch_ahead off\|2m\|5m\|10m\|20m`, `read_streams 0\|2\|4\|8`, `read_ahead 0\|64M\|…\|1G` (then `~/lanflix-service restart`) |
 | The watcher itself crashed | `lanflix-service` starts it again (backoff 5 s → 5 min) |
 
 If **you** stop Plex (`~/lanflix plex stop`), it stays stopped until `~/lanflix plex start`.

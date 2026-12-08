@@ -48,6 +48,17 @@ DEFAULTS: dict = {
     "vfs_cache_max_age": "24h",
     "bwlimit": "off",
     "buffer_size": "16M",
+    # Parallel downloads per open file (rclone --vfs-read-chunk-streams, 8M
+    # chunks): a slow or per-connection-capped server is read N chunks at a
+    # time. "0" = rclone's classic single growing stream.
+    "read_streams": "4",
+    # Extra read-ahead on disk while a file is read (--vfs-read-ahead; only
+    # with vfs_cache_mode full).
+    "read_ahead": "256M",
+    # Play-aware prefetch (lanflix watch): while Plex plays something, read this
+    # much playing time ahead of the viewer into the cache; also warms the next
+    # episode. Needs vfs_cache_mode full.
+    "prefetch_ahead": "5m",
     # How hard rclone retries a failed request before reporting an error to
     # Plex. Higher = a blip is absorbed instead of surfacing as "file gone".
     "low_level_retries": 10,
@@ -117,6 +128,9 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "dir_cache_time": {"1h", "6h", "12h", "24h", "48h", "72h", "168h"},
     "vfs_cache_mode": {"off", "minimal", "writes", "full"},
     "buffer_size": {"8M", "16M", "32M", "64M", "128M", "256M"},
+    "read_streams": {"0", "2", "4", "8"},
+    "read_ahead": {"0", "64M", "128M", "256M", "512M", "1G"},
+    "prefetch_ahead": {"off", "2m", "5m", "10m", "20m"},
     "bwlimit": {"off", "1M", "5M", "10M", "25M", "50M", "100M"},
     "plex_scan_interval": {"6h", "12h", "24h"},
     "plex_heavy_hours": {"0-6", "1-7", "2-8", "3-9", "23-7", "any"},

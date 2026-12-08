@@ -68,6 +68,8 @@ $settings = @{
     vfs_cache_max_age  = "24h"
     buffer_size        = "16M"
     bwlimit            = "off"
+    read_streams       = "4"
+    read_ahead         = "256M"
 }
 # Values must match the option sets offered by the GUI (mirrors app/config.py).
 # Anything else is ignored, so a hand-edited/corrupt settings.json cannot
@@ -79,13 +81,15 @@ $allowed = @{
     vfs_cache_max_age  = @("1h", "6h", "12h", "24h", "48h", "72h")
     buffer_size        = @("8M", "16M", "32M", "64M", "128M", "256M")
     bwlimit            = @("off", "1M", "5M", "10M", "25M", "50M", "100M")
+    read_streams       = @("0", "2", "4", "8")
+    read_ahead         = @("0", "64M", "128M", "256M", "512M", "1G")
 }
 $settingsPath = Join-Path $root "settings.json"
 if (Test-Path $settingsPath) {
     try {
         $disk = Get-Content $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($k in @("vfs_cache_mode", "dir_cache_time", "vfs_cache_max_size",
-                         "vfs_cache_max_age", "buffer_size", "bwlimit")) {
+                         "vfs_cache_max_age", "buffer_size", "bwlimit", "read_streams", "read_ahead")) {
             $v = "$($disk.$k)"
             if ($null -eq $disk.$k -or $v -eq "") { continue }
             if ($allowed[$k] -notcontains $v) {
@@ -116,6 +120,18 @@ $rcloneArgs = @(
     "--buffer-size", $settings.buffer_size
 )
 if ($settings.bwlimit -ne "off") { $rcloneArgs += @("--bwlimit", $settings.bwlimit) }
+# Parallel chunk downloads (rclone 1.64+; an older rclone would refuse the
+# whole mount over the unknown flag) + disk read-ahead (full cache only).
+# Mirrors app/rclone.py read_tuning_args.
+if ($settings.read_streams -ne "0") {
+    $rv = "$(& $rclonePath version 2>$null | Select-Object -First 1)"
+    if ($rv -match 'v(\d+)\.(\d+)' -and ([int]$matches[1] -gt 1 -or [int]$matches[2] -ge 64)) {
+        $rcloneArgs += @("--vfs-read-chunk-streams", $settings.read_streams, "--vfs-read-chunk-size", "8M")
+    }
+}
+if ($settings.read_ahead -ne "0" -and $settings.vfs_cache_mode -eq "full") {
+    $rcloneArgs += @("--vfs-read-ahead", $settings.read_ahead)
+}
 
 # Defense-in-depth: quote any argument containing whitespace so even a
 # hand-edited settings.json cannot add extra argv tokens to rclone. All

@@ -660,6 +660,35 @@ def logs(a) -> int:
     return 0
 
 
+def streams(a) -> int:
+    """What Plex is playing and how far ahead the cache is (from `lanflix watch`)."""
+    from .prefetch import AHEAD_SECONDS, read_state
+    s = config.load()
+    st = read_state()
+    ahead = str(s.get("prefetch_ahead", "5m"))
+    mode = str(s.get("vfs_cache_mode"))
+    print(c(f"  prefetch: {ahead} ahead, {s.get('read_streams', '4')} parallel streams per read, "
+            f"read-ahead {s.get('read_ahead', '256M')}, cache mode {mode}", "dim"))
+    if mode != "full" or not AHEAD_SECONDS.get(ahead):
+        out(WARN, "play-aware prefetch is off (needs vfs_cache_mode full and prefetch_ahead not 'off')")
+    if time.time() - float(st.get("t", 0)) > 30:
+        out(WARN, "no fresh data - is `lanflix watch` / the service running?")
+        return 1
+    rows = st.get("streams", [])
+    if not rows:
+        print("  nothing playing")
+        return 0
+    for r in rows:
+        lead = (r.get("cached_to") or 0) - r.get("pos", 0)
+        need = r.get("need_bps") or 1
+        sp = r.get("speed_bps")
+        out(WARN if r.get("slow") else OK,
+            f"{r['title']}: cached {lead / need / 60:.1f} min ahead ({lead >> 20} MB)"
+            + (f", source {sp / 1e6:.2f} MB/s vs needed {need / 1e6:.2f} MB/s" if sp else "")
+            + (" - source too slow" if r.get("slow") else ""))
+    return 0
+
+
 # ── background watcher + systemd service ───────────────────────────────
 def watch(a) -> int:
     """Headless engine: mount on start (if asked), then auto-heal, Plex
@@ -684,6 +713,10 @@ def watch(a) -> int:
         if not PlexManager.reachable():
             r = PlexManager.start()
             eng.event(f"startup Plex: {r.get('msg')}")
+    # Play-aware read-ahead into the rclone cache (own thread; idle unless
+    # something plays and vfs_cache_mode is full). See prefetch.py.
+    from .prefetch import Prefetcher
+    Prefetcher(event=eng.event).start()
     interval = float(config.load().get("poll_interval", 2.5))
     try:
         while True:

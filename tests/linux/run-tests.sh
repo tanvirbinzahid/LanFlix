@@ -86,6 +86,8 @@ $L quicklinks list >/tmp/out; has "quicklinks list shows it" "Router"
 chk "quicklinks remove" $L quicklinks remove Router
 chk "logs rclone --level error" $L logs rclone --level error -n 5
 
+. /kit/prefetch-tests.sh
+
 echo "== switching links + safety"
 chk "link use web remounts onto the HTTP server" $L link use web
 waitfor 'ls ~/media-mount/web 2>/dev/null | grep -q "TV Series"' 20 && ok "web link mounted after switch" || no "web link mounted after switch"

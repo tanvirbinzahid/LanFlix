@@ -71,6 +71,10 @@ class H(BaseHTTPRequestHandler):
             return
         if p == "/status/sessions":
             try:
+                return self._xml(open("/tmp/fake-sessions.xml").read())
+            except OSError:
+                pass
+            try:
                 n = int(open("/tmp/fake-sessions").read().strip() or 0)
             except (OSError, ValueError):
                 n = 0

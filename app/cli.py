@@ -337,6 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     mo.add_argument("--timeout", type=int, default=60)
     cmd("unmount", m.unmount, "unmount the active link")
     cmd("remount", m.remount, "unmount + mount (applies new settings)").add_argument("--timeout", type=int, default=60)
+    cmd("streams", m.streams, "what Plex is playing and how far ahead the cache is")
 
     px = cmd("plex", m.plex, "Plex: start/stop/restart, libraries, scan, refresh, tune, add/edit/remove, "
                              "open, trash")
