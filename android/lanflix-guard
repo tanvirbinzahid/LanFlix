@@ -9,7 +9,11 @@
 #   * keeps an SSH server on :8022 - Termux's own sshd, run as the Termux user
 #     with its network groups, but not inside the app, so killing Termux no
 #     longer takes it down (your logins work exactly as before);
-#   * keeps lanflix-netwatch (Wi-Fi power saving off / stuck-Wi-Fi reset) running;
+#   * keeps lanflix-netwatch (Wi-Fi power saving off / stuck-Wi-Fi reset) running,
+#     as root (never firewalled, so it can't mistake the firewall for dead Wi-Fi);
+#   * keeps Termux on the battery allowlist and restarts its app service when
+#     Android killed it: Android 15+ firewalls a background/killed app's user id,
+#     which includes this sshd (seen: listening, every packet dropped);
 #   * starts LANflix (mount + Plex + watcher) after boot or if it vanished -
 #     unless you stopped it on purpose (`~/lanflix-service stop` leaves
 #     ~/.lanflix-stopped; `start` removes it);
@@ -46,7 +50,7 @@ as_termux() {
 }
 alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 ssh_listening() { grep -qiE ':1F56 [0-9A-F]+:[0-9A-F]+ 0A' /proc/net/tcp /proc/net/tcp6 2>/dev/null; }  # :8022
-netwatch_alive() { [ -f "$TH/.lanflix-netwatch.pid" ] && kill -0 "$(cat "$TH/.lanflix-netwatch.pid")" 2>/dev/null; }
+netwatch_alive() { [ -n "$(pgrep -f 'lanflix-netwatc[h] _loop' 2>/dev/null)" ]; }
 lanflix_alive() {
   for p in $(pgrep -f 'lanflix-svc _loop' 2>/dev/null); do
     [ "$p" != "$$" ] && return 0
@@ -54,7 +58,7 @@ lanflix_alive() {
   return 1
 }
 protect() {   # the kernel OOM killer picks these last (Android's lmkd never kills non-app processes)
-  for p in $(pgrep -x sshd 2>/dev/null) $(cat "$TH/.lanflix-netwatch.pid" 2>/dev/null) $$; do
+  for p in $(pgrep -x sshd 2>/dev/null) $(pgrep -f 'lanflix-netwatc[h] _loop' 2>/dev/null) $$; do
     [ -w "/proc/$p/oom_score_adj" ] && [ "$(cat "/proc/$p/oom_score_adj")" -gt -900 ] && echo -900 > "/proc/$p/oom_score_adj"
   done 2>/dev/null
 }
@@ -71,8 +75,27 @@ lmk_swap() {
   fi
 }
 
+# Android 15+ firewalls an app's user id while the app is in the background or
+# killed (dumpsys netpolicy: blocked=APP_BACKGROUND|RESTRICTED_MODE) - that
+# includes this sshd, which runs as the Termux user: it listened but every
+# packet was dropped (2026-12-09). Allowed: FOREGROUND | POWER_SAVE_ALLOWLIST.
+# So: Termux on the battery allowlist, and its app (foreground service) is
+# brought back when Android killed it.
+termux_net() {
+  dumpsys deviceidle whitelist 2>/dev/null | grep -q com.termux || {
+    dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1 && log "Termux added to the battery allowlist (keeps its network when in the background)"; }
+  if ! pidof com.termux >/dev/null 2>&1; then
+    am start-foreground-service -n com.termux/.app.TermuxService >/dev/null 2>&1 \
+      || am startservice -n com.termux/.app.TermuxService >/dev/null 2>&1
+    sleep 3
+    pidof com.termux >/dev/null 2>&1 && log "Termux app was killed - started its service again" \
+      || log "Termux app was killed and could not be restarted"
+  fi
+}
+
 check() {
   lmk_swap
+  termux_net
   if ! ssh_listening; then
     as_termux "$PRE/bin/sshd" >> "$LOG" 2>&1
     sleep 2
@@ -81,7 +104,7 @@ check() {
   fi
   if [ ! -f "$TH/.lanflix-stopped" ]; then
     if [ -f "$TH/lanflix-netwatch" ] && ! netwatch_alive; then
-      as_termux "$PRE/bin/sh" "$TH/lanflix-netwatch" start >/dev/null 2>&1 && log "netwatch was not running - started it"
+      HOME=$TH /system/bin/sh "$TH/lanflix-netwatch" start >/dev/null 2>&1 && log "netwatch was not running - started it (as root)"
     fi
     if [ -f "$TH/lanflix-service" ] && ! lanflix_alive; then
       log "LANflix was not running - starting it"

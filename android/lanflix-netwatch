@@ -4,12 +4,20 @@
 #     screen off that drops/delays packets to Plex. Turned off every minute.
 #   * The Wi-Fi gets stuck (router unreachable for 5 checks in a row): toggle it
 #     off/on, at most once per 30 min. Everything goes to ~/.lanflix-netwatch.log.
-# Started/stopped by ~/lanflix-service. Needs root (su).
+# Started/stopped by ~/lanflix-service (and kept alive by ~/lanflix-guard). Needs root (su).
+# The loop always runs as ROOT: Android firewalls the Termux user while Termux
+# is killed or in the background, and a loop running as that user then "sees"
+# the router as down and toggles a perfectly good Wi-Fi (2026-12-09).
 set -u
+HOME=${HOME:-/data/data/com.termux/files/home}
 PIDF=$HOME/.lanflix-netwatch.pid
 LOG=$HOME/.lanflix-netwatch.log
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $*" >> "$LOG"; }
-alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+# Found by name, as root: a PID file alone can't be checked across Android's
+# app sandbox (a Termux-side `kill -0` on a root process fails -> duplicates).
+# The [h] keeps the pattern from matching this command line itself.
+loops() { su -c "pgrep -f 'lanflix-netwatc[h] _loop'" 2>/dev/null; }
+alive() { [ -n "$(loops)" ]; }
 # Android keeps the Wi-Fi default route in its own table ("table wlan0"),
 # so plain `ip route` doesn't show it.
 gateway() { su -c "ip route show table all" 2>/dev/null | awk '/^default via [0-9.]+ dev wlan0/{print $3; exit}'; }
@@ -17,17 +25,18 @@ gateway() { su -c "ip route show table all" 2>/dev/null | awk '/^default via [0-
 case "${1:-status}" in
   start)
     alive && exit 0
-    nohup sh "$0" _loop >/dev/null 2>&1 &
-    echo $! > "$PIDF"; echo "netwatch started" ;;
+    SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    su -c "HOME='$HOME' PATH=/system/bin:/data/data/com.termux/files/usr/bin nohup /system/bin/sh '$SELF' _loop >/dev/null 2>&1 </dev/null &"
+    sleep 1; loops | head -1 > "$PIDF" 2>/dev/null; echo "netwatch started" ;;
   stop)
-    alive && kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; echo "netwatch stopped" ;;
+    for p in $(loops); do su -c "kill $p" 2>/dev/null; done; rm -f "$PIDF"; echo "netwatch stopped" ;;
   check)                                  # one pass, printed (nothing is changed)
     gw=$(gateway)
     echo "router: ${gw:-NOT FOUND}"
     [ -n "$gw" ] && { ping -c 3 -W 3 "$gw" >/dev/null 2>&1 && echo "router answers" || echo "router NOT answering"; }
     echo "$(su -c "iw dev wlan0 get power_save" 2>&1)" ;;
   status)
-    alive && echo "netwatch running (pid $(cat "$PIDF"))" || echo "netwatch not running"
+    p=$(loops | tr '\n' ' '); [ -n "$p" ] && echo "netwatch running (pid $p)" || echo "netwatch not running"
     tail -n 5 "$LOG" 2>/dev/null ;;
   _loop)
     [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 200000 ] && tail -n 300 "$LOG" > "$LOG.1" && mv "$LOG.1" "$LOG"
