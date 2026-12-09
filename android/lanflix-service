@@ -8,6 +8,8 @@ CHROOT=/data/data/com.termux/files/usr/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/s
 UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ACTION=${1:-status}
 case "$ACTION" in start|restart) command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock ;; esac
+# A deliberate stop is remembered, so ~/lanflix-guard doesn't start it again.
+case "$ACTION" in start|restart) rm -f "$HOME/.lanflix-stopped" ;; stop) touch "$HOME/.lanflix-stopped" ;; esac
 # Android side: Wi-Fi power saving off + stuck Wi-Fi reset (see lanflix-netwatch)
 NW=$HOME/lanflix-netwatch
 if [ -f "$NW" ]; then

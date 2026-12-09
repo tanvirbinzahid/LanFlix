@@ -32,6 +32,10 @@ r = st["streams"][0]
 assert r["cached_to"] - r["pos"] >= 20 << 20, r
 PY
 $L streams >/tmp/out; has "lanflix streams shows the lead" "Big Film: cached"
+# root cause of the 2026-12-09 freeze: the watcher must never hold a mount file
+# open (children inherit it; closing it there waits on rclone)
+held=0; for i in 1 2 3 4 5 6; do n=$(ls -l /proc/$WP/fd 2>/dev/null | grep -c "media-mount"); held=$((held + n)); sleep 0.5; done
+[ "$held" = 0 ] && ok "watcher holds no movie file open while prefetching (reads run in dd)" || no "watcher held mount files open ($held samples)"
 # rclone's own read-ahead (64M + parallel chunks) has filled the file to its END
 # by now, so a jump forward is already cached; jump BACK to the uncached start.
 k0=$(cached_kb); sess 0

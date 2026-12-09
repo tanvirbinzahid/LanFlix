@@ -88,6 +88,7 @@ lanflix dashboard                       # live dashboard: health, pipeline, libr
 | `plex start\|stop\|restart\|libraries\|scan\|add\|edit\|remove\|open\|trash` | Plex control and library management |
 | `settings set\|preset` · `quicklinks` · `logs -f` | settings, shortcuts, rclone/Plex/event logs |
 | `watch` · `service` · `lanflix-svc` | background self-healing (systemd, or the bundled supervisor without it): remounts a dead mount, restarts a crashed or hung Plex (never a merely busy one), says what Plex is busy with, keeps Plex's scan settings network-friendly, resumes an interrupted artwork refresh, and restarts itself if it dies |
+| `lanflix-guard status` (Android) | root guard outside Termux: SSH, netwatch and LANflix come back when Android kills Termux for memory |
 | `streams` | what Plex is playing and how far ahead the cache is (play-aware prefetch in `watch`: reads ahead of the viewer, follows seeks, warms the next episode; rclone pulls with parallel chunk streams) |
 | `plex tune [--apply]` · `plex refresh --metadata` | network-friendly Plex settings · full artwork refresh that survives restarts and gives way to playback (`--pause`, `--cancel`) |
 

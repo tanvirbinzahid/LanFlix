@@ -1,0 +1,133 @@
+#!/system/bin/sh
+# lanflix-guard start|stop|status|install|uninstall|once|_loop
+#
+# Android's low-memory killer (lmkd) kills the Termux APP when RAM runs short,
+# and every process Termux started dies with it: the SSH server and the Wi-Fi
+# watcher first. (Seen 2026-12-09: SSH refused on :8022 while the phone was up;
+# memory "full" stalls ~28 %.) This guard runs as ROOT from Magisk
+# (/data/adb/service.d), i.e. OUTSIDE the Termux app, and every 30 s:
+#   * keeps an SSH server on :8022 - Termux's own sshd, run as the Termux user
+#     with its network groups, but not inside the app, so killing Termux no
+#     longer takes it down (your logins work exactly as before);
+#   * keeps lanflix-netwatch (Wi-Fi power saving off / stuck-Wi-Fi reset) running;
+#   * starts LANflix (mount + Plex + watcher) after boot or if it vanished -
+#     unless you stopped it on purpose (`~/lanflix-service stop` leaves
+#     ~/.lanflix-stopped; `start` removes it);
+#   * marks these processes as last-to-kill (oom_score_adj -900) for the
+#     kernel's own out-of-memory killer;
+#   * makes Android's memory killer count the swap FILE. Since Android 14 lmkd
+#     caps "free swap" at about the free RAM (right for zram, which lives in
+#     RAM), so with 8 GB of swap file free it still reported "swap is low
+#     (595200kB < 1048572kB)" and killed apps. swap_compression_ratio=0 = count
+#     real free swap. LMK_SWAP=keep in ~/.lanflix-android.conf leaves it alone.
+# Log: ~/.lanflix-guard.log.  Needs Magisk (root).
+set -u
+TH=/data/data/com.termux/files/home
+PRE=/data/data/com.termux/files/usr
+PIDF=$TH/.lanflix-guard.pid
+LOG=$TH/.lanflix-guard.log
+STUB=/data/adb/service.d/lanflix-guard.sh
+SELF=$TH/lanflix-guard
+INTERVAL=${LANFLIX_GUARD_INTERVAL:-30}
+
+if [ "$(id -u)" != 0 ]; then exec su -c "sh '$SELF' $*"; fi
+
+TU=$(stat -c %u "$TH" 2>/dev/null)
+GRP="3003,9997,$((TU + 10000)),$((TU + 40000))"   # inet, everybody, cache, all - as the app has
+log() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S')  $*" >> "$LOG"
+  chown "$TU:$TU" "$LOG" 2>/dev/null
+}
+# Run a Termux program as the Termux user, with Termux's environment.
+as_termux() {
+  env -i HOME=$TH PREFIX=$PRE PATH=$PRE/bin:/system/bin TMPDIR=$PRE/tmp LANG=en_US.UTF-8 \
+      LD_PRELOAD=$PRE/lib/libtermux-exec.so ANDROID_DATA=/data ANDROID_ROOT=/system \
+      "$PRE/bin/setpriv" --reuid="$TU" --regid="$TU" --groups="$GRP" -- "$@"
+}
+alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+ssh_listening() { grep -qiE ':1F56 [0-9A-F]+:[0-9A-F]+ 0A' /proc/net/tcp /proc/net/tcp6 2>/dev/null; }  # :8022
+netwatch_alive() { [ -f "$TH/.lanflix-netwatch.pid" ] && kill -0 "$(cat "$TH/.lanflix-netwatch.pid")" 2>/dev/null; }
+lanflix_alive() {
+  for p in $(pgrep -f 'lanflix-svc _loop' 2>/dev/null); do
+    [ "$p" != "$$" ] && return 0
+  done
+  return 1
+}
+protect() {   # the kernel OOM killer picks these last (Android's lmkd never kills non-app processes)
+  for p in $(pgrep -x sshd 2>/dev/null) $(cat "$TH/.lanflix-netwatch.pid" 2>/dev/null) $$; do
+    [ -w "/proc/$p/oom_score_adj" ] && [ "$(cat "/proc/$p/oom_score_adj")" -gt -900 ] && echo -900 > "/proc/$p/oom_score_adj"
+  done 2>/dev/null
+}
+
+LMKP=persist.device_config.lmkd_native.swap_compression_ratio
+lmk_swap() {
+  LMK_SWAP=; [ -f "$TH/.lanflix-android.conf" ] && LMK_SWAP=$(sed -n 's/^LMK_SWAP=//p' "$TH/.lanflix-android.conf" | tail -1)
+  [ "$LMK_SWAP" = keep ] && return
+  grep -q /data/lanflix.swap /proc/swaps 2>/dev/null || return     # only with a swap file on disk
+  if [ "$(getprop $LMKP)" != 0 ]; then
+    device_config put lmkd_native swap_compression_ratio 0 >/dev/null 2>&1
+    setprop $LMKP 0; setprop lmkd.reinit 1
+    log "memory killer now counts the swap file (lmkd swap_compression_ratio 0)"
+  fi
+}
+
+check() {
+  lmk_swap
+  if ! ssh_listening; then
+    as_termux "$PRE/bin/sshd" >> "$LOG" 2>&1
+    sleep 2
+    if ssh_listening; then log "SSH server was down (Termux killed?) - restarted it outside the Termux app"
+    else log "SSH server down and could not be restarted"; fi
+  fi
+  if [ ! -f "$TH/.lanflix-stopped" ]; then
+    if [ -f "$TH/lanflix-netwatch" ] && ! netwatch_alive; then
+      as_termux "$PRE/bin/sh" "$TH/lanflix-netwatch" start >/dev/null 2>&1 && log "netwatch was not running - started it"
+    fi
+    if [ -f "$TH/lanflix-service" ] && ! lanflix_alive; then
+      log "LANflix was not running - starting it"
+      as_termux "$PRE/bin/sh" "$TH/lanflix-service" start >> "$TH/lanflix-boot.log" 2>&1
+    fi
+  fi
+  protect
+}
+
+case "${1:-status}" in
+  _loop)
+    echo $$ > "$PIDF"
+    [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 200000 ] && tail -n 300 "$LOG" > "$LOG.1" && mv "$LOG.1" "$LOG"
+    log "guard running (pid $$)"
+    # after a reboot: Termux's files are readable only after the first unlock,
+    # and give Wi-Fi a moment
+    while [ "$(getprop sys.boot_completed)" != 1 ] || [ ! -x "$PRE/bin/sshd" ]; do sleep 10; done
+    [ "$(cut -d. -f1 /proc/uptime)" -lt 300 ] && sleep 45
+    while :; do check; sleep "$INTERVAL"; done ;;
+  start)
+    alive && { echo "guard already running (pid $(cat "$PIDF"))"; exit 0; }
+    nohup /system/bin/sh "$SELF" _loop >/dev/null 2>&1 < /dev/null &
+    sleep 1; alive && echo "guard started (pid $(cat "$PIDF"))" || { echo "guard did not start"; exit 1; } ;;
+  stop)
+    alive && kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; echo "guard stopped" ;;
+  once) check; echo "checked (see $LOG)" ;;
+  install)    # start at every boot, from Magisk (no Termux needed)
+    mkdir -p /data/adb/service.d
+    cat > "$STUB" <<EOF
+#!/system/bin/sh
+# LANflix guard: keeps SSH + LANflix up even when Android kills Termux.
+# Waits for the first unlock (Termux's files are encrypted until then).
+( until [ -r "$SELF" ]; do sleep 10; done
+  exec /system/bin/sh "$SELF" _loop ) >/dev/null 2>&1 < /dev/null &
+EOF
+    chmod 755 "$STUB"; echo "installed $STUB (runs at every boot)" ;;
+  uninstall)
+    rm -f "$STUB"; sh "$SELF" stop
+    device_config delete lmkd_native swap_compression_ratio >/dev/null 2>&1
+    setprop $LMKP ""; setprop lmkd.reinit 1
+    echo "removed $STUB; memory killer back to Android's default" ;;
+  status)
+    alive && echo "guard running (pid $(cat "$PIDF"))" || echo "guard not running"
+    [ -f "$STUB" ] && echo "starts at boot: yes ($STUB)" || echo "starts at boot: no (lanflix-guard install)"
+    ssh_listening && echo "ssh :8022 listening" || echo "ssh :8022 NOT listening"
+    echo "memory killer counts swap file: $([ "$(getprop $LMKP)" = 0 ] && echo yes || echo no)"
+    tail -n 5 "$LOG" 2>/dev/null ;;
+  *) echo "usage: lanflix-guard start|stop|status|install|uninstall|once" >&2; exit 2 ;;
+esac

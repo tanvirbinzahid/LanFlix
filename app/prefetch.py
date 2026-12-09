@@ -21,6 +21,11 @@ Pure planning helpers are separate from I/O so they can be unit-tested.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import signal
+import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET  # local Plex API only (as in plexm.py)
@@ -276,9 +281,18 @@ class Prefetcher:
     @staticmethod
     def _read(path: str, start: int, end: int, budget_s: float) -> int:
         """Read [start, end) through the mount (fills rclone's cache); stop at the
-        time budget so a seek is noticed on the next tick. Returns bytes read."""
+        time budget so a seek is noticed on the next tick. Returns bytes read.
+
+        On Linux the read runs in a separate `dd`, never in this process: an
+        open file on the FUSE mount is inherited by every child the watcher
+        forks, and closing it there makes the kernel ask rclone to FLUSH it.
+        When rclone can't answer for that file (its download failing), the
+        child hangs before exec - live 2026-12-09: the watcher's Plex restart
+        froze on exactly that for 10 hours and Plex stayed down."""
         if end <= start:
             return 0
+        if os.name != "nt" and shutil.which("dd"):
+            return _read_dd(path, start, end, budget_s)
         got, t0 = 0, time.monotonic()
         try:
             with open(path, "rb", buffering=0) as f:
@@ -305,6 +319,43 @@ class Prefetcher:
             STATE_FILE.write_text(json.dumps({"t": time.time(), "streams": rows}), encoding="utf-8")
         except OSError:
             pass
+
+
+_STUCK: dict[str, subprocess.Popen] = {}       # path -> a dd that didn't stop in time
+_DD_BYTES = re.compile(rb"^(\d+) bytes", re.M)
+
+
+def _read_dd(path: str, start: int, end: int, budget_s: float) -> int:
+    """`dd` the range to /dev/null, stopped (SIGINT: dd reports and exits) at the
+    budget. A dd stuck inside the mount is left alone and that file is skipped
+    until it ends - never a pile of stuck readers."""
+    p = _STUCK.get(path)
+    if p is not None:
+        if p.poll() is None:
+            return 0
+        del _STUCK[path]
+    for k, q in list(_STUCK.items()):           # reap finished ones
+        if q.poll() is not None:
+            del _STUCK[k]
+    try:
+        p = subprocess.Popen(["dd", f"if={path}", "of=/dev/null", "bs=1M", "iflag=skip_bytes,count_bytes",
+                              f"skip={start}", f"count={end - start}"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             start_new_session=True)
+    except OSError:
+        return 0
+    try:
+        _, err = p.communicate(timeout=budget_s)
+    except subprocess.TimeoutExpired:
+        p.send_signal(signal.SIGINT)
+        try:
+            _, err = p.communicate(timeout=3)
+        except subprocess.TimeoutExpired:            # blocked inside FUSE
+            p.kill()
+            _STUCK[path] = p
+            return 0
+    m = _DD_BYTES.search(err or b"")
+    return int(m.group(1)) if m else 0
 
 
 def read_state() -> dict:

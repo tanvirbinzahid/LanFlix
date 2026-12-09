@@ -73,6 +73,7 @@ PRESSURE_NOTE_S = (1800.0) * _S
 WRITE_GUARD_COOLDOWN_S = (300.0) * _S     # between two cancels
 WRITE_NOTE_S = (1800.0) * _S              # repeat "writes blocked, nothing to pause"
 PAUSE_HOLD_S = (1800.0) * _S              # a pause for playback lasts at least this long
+ACTION_STUCK_S = (600.0) * _S             # an action running longer is released as stuck
 DRAIN_GRACE_S = (600.0) * _S              # queued metadata still running this long after a pause
 DRAIN_EVERY_S = (3600.0) * _S             # at most one queue-clearing restart per hour
 EVENTS_LOG = DATA_DIR / "events.log"
@@ -101,6 +102,7 @@ class Engine:
         self._cpu_prev = cpu_ticks()
         self._lock = threading.Lock()
         self._busy = False
+        self._action: dict = {}             # the running action: name, since, token
         # auto-heal
         self._heal_attempts = 0
         self._heal_last = 0.0
@@ -175,6 +177,7 @@ class Engine:
 
     # ── one control-loop step (call every few seconds) ──
     def tick(self, st: dict) -> None:
+        self._release_stuck_action()
         self._edges(st)
         if self.heal:
             self._auto_heal(st)
@@ -563,18 +566,37 @@ class Engine:
                 return False
             self._busy = True
 
+        token = object()
+        self._action = {"name": name, "since": time.monotonic(), "token": token}
+
         def run():
             try:
                 r = fn()
                 r = r if isinstance(r, dict) else {"ok": True, "msg": str(r or "done")}
             except Exception as e:      # an action must never kill the loop
                 r = {"ok": False, "msg": str(e)}
-            self._busy = False
+            with self._lock:
+                if self._action.get("token") is not token:
+                    return              # released as stuck long ago; don't touch state
+                self._busy = False
+                self._action = {}
             self.event(f"{name}: {'ok' if r.get('ok') else 'FAILED'} - {r.get('msg', '')}")
             if done:
                 done(r)
         threading.Thread(target=run, name=f"action-{name}", daemon=True).start()
         return True
+
+    def _release_stuck_action(self) -> None:
+        """An action that never returns (a child process frozen before exec,
+        2026-12-09) must not switch healing off for good: after
+        ACTION_STUCK_S say so and carry on; its thread is abandoned."""
+        with self._lock:
+            a = self._action
+            if not (self._busy and a and time.monotonic() - a["since"] > ACTION_STUCK_S):
+                return
+            self._busy, self._action = False, {}
+        self.event(f"{a['name']}: no result after {int(ACTION_STUCK_S / 60)} min - stuck; "
+                   "carrying on with health checks and healing")
 
     @property
     def busy(self) -> bool:

@@ -128,10 +128,16 @@ Plex Media Serv
 fi
 
 say "Termux commands"
-for f in lanflix lanflix-service lanflix-update lanflix-netwatch ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done
+for f in lanflix lanflix-service lanflix-update lanflix-netwatch lanflix-guard ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done
 mkdir -p "$HOME/.termux/boot"
 install -m 755 "$HERE/android/boot-lanflix.sh" "$HOME/.termux/boot/20-lanflix.sh"
 ok "~/lanflix  ~/lanflix-service  ~/lanflix-update  ~/ubuntu-shell  (+ Termux:Boot hook)"
+# Root guard outside the Termux app: when Android kills Termux for memory,
+# SSH, the Wi-Fi watcher and LANflix come back by themselves (and it starts
+# everything at boot even without Termux:Boot). Restart it so updates apply.
+sh "$HOME/lanflix-guard" install >/dev/null && sh "$HOME/lanflix-guard" stop >/dev/null
+sh "$HOME/lanflix-guard" start >/dev/null && ok "guard: SSH + LANflix survive Termux being killed (~/lanflix-guard status)" \
+  || echo "  ! guard not started - ~/lanflix-guard start" >&2
 cat <<EOF
 
   Done. Next:

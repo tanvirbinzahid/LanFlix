@@ -504,3 +504,21 @@ def test_fix_refused_play_turns_picture_subtitles_off(monkeypatch):
 
 def test_tuning_keeps_plex_debug_log_for_decisions():
     assert ph.tuning_targets(43200)["logDebug"] == "1"
+
+
+def test_stuck_action_is_released_and_reported(sandbox, monkeypatch):
+    import threading
+    clock = [100.0]
+    monkeypatch.setattr(eng_mod.time, "monotonic", lambda: clock[0])
+    e, ev, act = make_engine(manage_plex=True)
+    e.run_action = eng_mod.Engine.run_action.__get__(e)          # the real one, not the fake
+    gate = threading.Event()
+    assert e.run_action("plex_drain", lambda: gate.wait(5) and {"ok": True, "msg": "late"})
+    assert e.busy
+    e._release_stuck_action()
+    assert e.busy                                               # not yet
+    clock[0] += eng_mod.ACTION_STUCK_S + 1
+    e._release_stuck_action()
+    assert not e.busy and "no result after 10 min - stuck" in ev[-1]
+    assert e.run_action("other", lambda: {"ok": True, "msg": "x"})   # healing can act again
+    gate.set()

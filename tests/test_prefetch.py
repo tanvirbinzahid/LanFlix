@@ -118,3 +118,21 @@ def test_refused_play_fixed_once_per_item(tmp_path, monkeypatch):
         f.write(line)
     p.fix_refused()                                              # same item again within 10 min: once
     assert fixed == ["879074"] and len(events) == 1 and "Baby (2015)" in events[0]
+
+
+def test_read_dd_counts_bytes_and_skips_a_stuck_reader(tmp_path, monkeypatch):
+    import subprocess as sp
+    if not __import__("shutil").which("dd"):
+        import pytest
+        pytest.skip("no dd")
+    f = tmp_path / "m.mkv"
+    f.write_bytes(b"x" * (6 << 20))
+    assert pf._read_dd(str(f), 1 << 20, 5 << 20, 10) == 4 << 20
+    class Stuck:                                   # a dd still inside the mount
+        def poll(self):
+            return None
+    pf._STUCK[str(f)] = Stuck()
+    called = []
+    monkeypatch.setattr(sp, "Popen", lambda *a, **k: called.append(a) or (_ for _ in ()).throw(OSError()))
+    assert pf._read_dd(str(f), 0, 1 << 20, 1) == 0 and called == []   # no second reader
+    pf._STUCK.clear()
