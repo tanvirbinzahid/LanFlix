@@ -282,3 +282,11 @@ def test_test_all_pressed_while_loading_runs_later(phone, monkeypatch):
     assert sorted(ran) == sorted(["DhakaFlix", "DhakaFlix12", "BDFlix", "BDFlix4", "DhakaFlix7",
                                   "DhakaFlix10", "DhakaFlix9"])
     assert not v.test_all
+
+
+def test_failure_reasons_from_real_phone_errors():
+    f = remotes.failure_reason
+    assert f('Failed to lsf with 2 errors: last error was: error in ListJSON: error listing "": failed to readDir: '
+             'Get "http://103.203.93.4/": net/http: timeout awaiting response headers') == "server not answering"
+    assert f('failed to readDir: Get "http://172.16.50.9/DHAKA-FLIX-9/": dial tcp 172.16.50.9:80: i/o timeout') \
+        == "unreachable"

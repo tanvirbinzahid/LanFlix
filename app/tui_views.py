@@ -476,6 +476,8 @@ class SourcesView(View):
                 body.append([("last test ", "dim"), (("reachable, " if t["ok"] else "FAILED: ") + str(t["msg"])
                                                      + (f" ({t['ms']} ms)" if t.get("ms") is not None else ""),
                                                      "ok" if t["ok"] else "bad")])
+                if t.get("detail"):
+                    body += [[(ln, "dim")] for ln in _wrap(t["detail"], width - 4)[:3]]
             rows.append([])
             rows += box(it["name"], body, width)
         return rows, focus

@@ -408,9 +408,24 @@ def check_server(name: str) -> dict:
         err = [ln for ln in (r.stderr or "").splitlines() if "ERROR" in ln or "Failed" in ln]
         detail = re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \w+\s*:\s*", "",
                         (err[-1] if err else (r.stderr or "").strip()[-160:]).strip())
-        return {"ok": False, "msg": detail or f"rclone exit {r.returncode}", "ms": ms, "folders": 0}
+        return {"ok": False, "msg": failure_reason(detail) or f"rclone exit {r.returncode}",
+                "detail": detail, "ms": ms, "folders": 0}
     n = len([ln for ln in (r.stdout or "").splitlines() if ln.strip()])
     return {"ok": True, "msg": f"{n} folders", "ms": ms, "folders": n}
+
+
+def failure_reason(detail: str) -> str:
+    """rclone's error text -> a short reason for a list ('no answer', …)."""
+    d = str(detail or "").lower()
+    for keys, why in ((("awaiting response headers", "deadline exceeded", "context deadline"), "server not answering"),
+                      (("i/o timeout", "no route to host", "network is unreachable", "dial tcp"), "unreachable"),
+                      (("connection refused",), "refused (server down?)"),
+                      (("404", "not found"), "folder not found (404)"),
+                      (("401", "403", "530", "login"), "login refused"),
+                      (("no such host",), "unknown host name")):
+        if any(k in d for k in keys):
+            return why
+    return detail[:80]
 
 
 def list_dir(remote: str, path: str = "", timeout: float = 45) -> tuple[list[dict] | None, str]:
