@@ -18,6 +18,11 @@ fi
 for m in proc sys dev dev/pts; do
   grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
 done
+# The kernel's FUSE control folder sits on its own mount inside /sys, which a
+# plain bind of /sys leaves out. LANflix reads it to spot a jammed rclone
+# (thousands of unanswered requests) and to release it.
+FC=/sys/fs/fuse/connections
+grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
 grep -q " $ROOTFS/dev/shm " /proc/mounts 2>/dev/null || \
   su -c "mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'" 2>/dev/null
 # Ubuntu's clock zone = the phone's (else it runs on UTC: logs 6 h off and

@@ -63,6 +63,11 @@ su -c "chown 0:0 '$ROOTFS' && chmod 755 '$ROOTFS'"
 for m in proc sys dev dev/pts; do
   grep -q " $ROOTFS/$m " /proc/mounts || su -c "mount -o bind /$m '$ROOTFS/$m'"
 done
+# The kernel's FUSE control folder sits on its own mount inside /sys, which a
+# plain bind of /sys leaves out. LANflix reads it to spot a jammed rclone
+# (thousands of unanswered requests) and to release it.
+FC=/sys/fs/fuse/connections
+grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
 grep -q " $ROOTFS/dev/shm " /proc/mounts || su -c "mkdir -p '$ROOTFS/dev/shm'; mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'"
 dns=$(getprop net.dns1 2>/dev/null); [ -n "$dns" ] || dns=1.1.1.1
 su -c "grep -q nameserver '$ROOTFS/etc/resolv.conf' 2>/dev/null || printf 'nameserver %s\nnameserver 1.1.1.1\n' $dns > '$ROOTFS/etc/resolv.conf'"

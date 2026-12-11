@@ -8,6 +8,11 @@ UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 for m in proc sys dev dev/pts; do
   grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
 done
+# The kernel's FUSE control folder sits on its own mount inside /sys, which a
+# plain bind of /sys leaves out. LANflix reads it to spot a jammed rclone
+# (thousands of unanswered requests) and to release it.
+FC=/sys/fs/fuse/connections
+grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
 # Optional: keep Plex's data on another volume (e.g. an SD card adopted as
 # internal storage). ~/.lanflix-android.conf:  PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex
 [ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"

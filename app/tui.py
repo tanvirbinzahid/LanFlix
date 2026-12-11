@@ -365,7 +365,16 @@ def enrich(st: dict) -> dict:
     libs = st.get("plex", {}).get("libraries") or []
     if libs and st.get("mount", {}).get("healthy") and st.get("health", {}).get("state") != "jammed":
         st["_folders"] = library_folder_report(libs, timeout=3.0)
+    _sys_extras(st, _storage_now())
     return st
+
+
+def _storage_now():
+    import os
+    if os.name == "nt":
+        return None
+    from .posix import fs_errors
+    return fs_errors()
 
 
 def render_text(st: dict | None, width: int = 100) -> str:
@@ -376,8 +385,24 @@ def render_text(st: dict | None, width: int = 100) -> str:
                      for row in render(st, width, recent_events(10), heal=False))
 
 
+def _sys_extras(st: dict, storage) -> None:
+    """Memory/disk pressure + storage errors for the SYSTEM panel. Read-only:
+    the monitor-only dashboard doesn't run the watcher's perf loop, which is
+    where these normally come from."""
+    sysi = st.setdefault("system", {})
+    if not sysi.get("pressure"):
+        try:
+            from .plexhealth import pressure
+            sysi["pressure"] = pressure()
+        except Exception:
+            pass
+    if sysi.get("storage") is None and storage is not None:
+        sysi["storage"] = storage
+
+
 class Dashboard:
     FOLDER_EVERY_S = 60.0          # library folder checks: once a minute is plenty
+    STORAGE_EVERY_S = 600.0        # kernel-log scan for disk errors
 
     def __init__(self, heal: bool, interval: float):
         self.engine = Engine(heal=heal)
@@ -389,6 +414,8 @@ class Dashboard:
         self.log_tab = 0
         self._folders: dict = {}
         self._folders_at = 0.0
+        self._storage = None
+        self._storage_at = -1e18
         self._stop = threading.Event()
 
     def poll(self):
@@ -409,6 +436,10 @@ class Dashboard:
                     self._folders = library_folder_report(libs, timeout=3.0)
                     self._folders_at = time.monotonic()
                 st["_folders"] = self._folders if ok else {}
+                if time.monotonic() - self._storage_at >= self.STORAGE_EVERY_S:
+                    self._storage_at = time.monotonic()
+                    self._storage = _storage_now()
+                _sys_extras(st, self._storage)
                 self.snapshot = st
             except Exception as e:      # never let a probe error kill the UI
                 self.say(f"status error: {e}")
