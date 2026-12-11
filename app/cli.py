@@ -60,11 +60,16 @@ def cmd_status(a) -> int:
             "last healthy", f"{_ago(h.get('last_ok_ago_s'))} ago" if h.get("last_ok_ago_s") is not None else "—"]])
     p = st["plex"]
     header("PLEX", "reachable" if p["reachable"] else "not reachable")
+    from .util import library_folder_report
+    rep = library_folder_report(p["libraries"]) if st["mount"].get("healthy") else {}
     for lb in p["libraries"]:
-        miss = [x for x in lb.get("paths", []) if not os.path.isdir(x)]
+        r = rep.get(lb["title"], {})
+        miss = r.get("missing", [])
         n = "—" if lb.get("count") is None else f"{int(lb['count']):,}"
-        print(f"    {lb['title']:<26} {n:>8}  "
-              + (c(f"⚠ {len(miss)} folder(s) missing", "warn") if miss else c("✓", "ok")))
+        mark = (c(f"⚠ {len(miss)} folder(s) missing", "warn") if miss
+                else c("? folders not checked (mount slow)", "dim") if r.get("unknown") or not rep
+                else c("✓", "ok"))
+        print(f"    {lb['title']:<26} {n:>8}  " + mark)
     sysi = st["system"]
     header("SYSTEM", sysi["hostname"])
     print(f"    CPU {sysi['cpu_pct']}%   RAM {sysi['memory'].get('used_pct', '—')}%   "

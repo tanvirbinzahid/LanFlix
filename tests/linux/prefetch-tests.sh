@@ -11,6 +11,7 @@ chk "remount with the new options" $L remount --timeout 40
 ARGS=$(pgrep -a rclone | head -1)
 echo "$ARGS" | grep -q -- "--vfs-read-chunk-streams 4 --vfs-read-chunk-size 8M" && ok "rclone pulls with 4 parallel chunk streams" || { no "parallel chunk streams flag"; echo "        $ARGS"; }
 echo "$ARGS" | grep -q -- "--vfs-read-ahead 64M" && ok "rclone disk read-ahead 64M (full cache)" || no "read-ahead flag"
+echo "$ARGS" | grep -q -- "--timeout 60s --contimeout 15s" && ok "rclone gives up on a silent source (timeout 60s, connect 15s)" || { no "timeout flags"; echo "        $ARGS"; }
 BIG="$HOME/media-mount/ftp/Movies/Big Film (2021)/big.mkv"
 CF="$LANFLIX_HOME/.rclone-cache/vfs/Priv/Movies/Big Film (2021)/big.mkv"
 cached_kb() { du -k "$CF" 2>/dev/null | cut -f1; }

@@ -76,6 +76,10 @@ PAUSE_HOLD_S = (1800.0) * _S              # a pause for playback lasts at least 
 ACTION_STUCK_S = (600.0) * _S             # an action running longer is released as stuck
 DRAIN_GRACE_S = (600.0) * _S              # queued metadata still running this long after a pause
 DRAIN_EVERY_S = (3600.0) * _S             # at most one queue-clearing restart per hour
+JAM_HEAL_S = (90.0) * _S                  # mount jammed this long -> abort + remount
+CANCEL_RETRY_S = (60.0) * _S              # a cancel Plex didn't answer is retried this soon
+FS_CHECK_S = (600.0) * _S                 # kernel log scan for disk/filesystem errors
+FS_NOTE_S = (3600.0) * _S                 # repeat a storage warning at most hourly
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -131,6 +135,9 @@ class Engine:
         self._write_note: float | None = None
         self._was_heavy: bool | None = None   # inside plex_heavy_hours at the last check
         self._drain = {"since": None, "last": -1e18}
+        self._jam_since: float | None = None
+        self._cancel_fails = 0
+        self._fs = {"next": 0.0, "note": None, "seen": 0, "last": None}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -166,6 +173,7 @@ class Engine:
                      "attempts": self._heal_attempts, "max": HEAL_MAX_ATTEMPTS,
                      "busy": self._busy},
             "system": {"cpu_pct": round(cpu), "memory": mem, "pressure": self._pressure,
+                       "storage": self._fs["last"],
                        "uptime_hours": round(uptime_hours(), 1),
                        "hostname": socket.gethostname()},
             "disk": disk_stats(str(DATA_DIR)) if DATA_DIR.exists() else {},
@@ -210,6 +218,11 @@ class Engine:
                 self.event("Auto-heal budget restored (stable 10 min)")
             return
         self._heal_stable_since = None
+        if state != "jammed":
+            self._jam_since = None
+        if state == "jammed" and not RcloneManager._stop_intent.is_set():
+            self._heal_jam(st, now)
+            return
         if state != "disconnected" or RcloneManager._stop_intent.is_set():
             return                         # slow/degraded/unknown: show, never restart
         if self._heal_attempts >= HEAL_MAX_ATTEMPTS:
@@ -229,6 +242,46 @@ class Engine:
             self.health.reconnecting = False
             self.health.invalidate()
         self.run_action("remount_auto", lambda: RcloneManager.start(timeout=120), done)
+
+    def _heal_jam(self, st: dict, now: float) -> None:
+        """rclone stopped answering reads: every film hangs, and nothing clears
+        it by itself (2026-12-11: 93,092 requests waiting, Plex scanners frozen
+        for 15 h). Playback is already broken, so this doesn't wait for an
+        empty house: abort the FUSE connection (frees every stuck process at
+        once) and mount again."""
+        from .rclone import RcloneManager, current_mount, fuse_abort
+        self._jam_since = self._jam_since or now
+        if now - self._jam_since < JAM_HEAL_S:
+            return
+        if self._heal_attempts >= HEAL_MAX_ATTEMPTS:
+            if not self._heal_exhausted:
+                self._heal_exhausted = True
+                self.event("Mount stuck and 3 resets didn't fix it - manual action needed "
+                           "(lanflix health / the rclone log)")
+            return
+        if now - self._heal_last < HEAL_COOLDOWN_S:
+            return
+        self._heal_attempts += 1
+        self._heal_last = now
+        waiting = st["health"].get("fuse_waiting")
+        self.event(f"Mount stuck: rclone has not answered {waiting:,} file requests for "
+                   f"{int((now - self._jam_since) / 60) or 1} min - films can't start. Resetting the "
+                   f"mount (attempt {self._heal_attempts}/{HEAL_MAX_ATTEMPTS})")
+        self._jam_since = None
+        self.health.reconnecting = True
+        self.health.invalidate()
+
+        def reset():
+            aborted = fuse_abort(current_mount())
+            r = RcloneManager.restart(timeout=120)
+            return {**r, "msg": ("stuck requests released; " if aborted else "") + str(r.get("msg", ""))}
+
+        def done(r):
+            self.health.reconnecting = False
+            self.health.invalidate()
+            self.event(f"Mount reset: {r.get('msg', '')}" if r.get("ok")
+                       else f"Mount reset FAILED: {r.get('msg', '')}")
+        self.run_action("remount_jam", reset, done)
 
     def _plex_watchdog(self, st: dict) -> None:
         if not bool(load().get("plex_watchdog", True)):
@@ -322,11 +375,16 @@ class Engine:
             sample, acts, pres = ph.probe(), ph.activities(), ph.pressure()
             blocked = ph.count_write_blocked(self._logtail.read_new())
             watching = ph.sessions()
+            fs = None
+            if os.name != "nt" and time.monotonic() >= self._fs["next"]:
+                from .posix import fs_errors
+                self._fs["next"] = time.monotonic() + FS_CHECK_S
+                fs = fs_errors()
             tuned = None
             if tune_due:
                 tuned = self._tune()
             self._perf_result = {"sample": sample, "acts": acts, "pressure": pres, "tuned": tuned,
-                                 "blocked": blocked, "sessions": watching}
+                                 "blocked": blocked, "sessions": watching, "fs": fs}
         except Exception as e:            # monitoring must never kill the watcher
             self._perf_result = {"sample": {"alive": None, "error": str(e)}, "acts": None,
                                  "pressure": {}, "tuned": None}
@@ -348,6 +406,8 @@ class Engine:
         p = self._perf
         p["sample"], p["acts"] = sample, acts
         self._pressure = res.get("pressure") or {}
+        if res.get("fs") is not None:
+            self._storage_check(res["fs"], now)
         t = res.get("tuned")
         if t and (t.get("changed") or not t.get("ok")):
             self.event(f"Plex tuning for a network library: {t.get('msg')}"
@@ -454,6 +514,19 @@ class Engine:
         self._guard_next = now + WRITE_GUARD_COOLDOWN_S
         busy = ph.summarize(acts)
         r = ph.cancel_refresh()
+        if not r.get("ok"):
+            # Plex was too busy to answer the cancel (05:05 on 2026-12-11: the
+            # download then ran on through the film). Don't record a pause that
+            # didn't happen - try again in a minute.
+            self._guard_next = now + CANCEL_RETRY_S
+            self._cancel_fails += 1
+            if self._cancel_fails == 1:          # once per run of failures, not every minute
+                self.event(f"{why}. Tried to pause the background work ({busy}) but Plex didn't "
+                           f"answer ({r['msg']}) - retrying every minute")
+            return
+        if self._cancel_fails:
+            self.event(f"Background work paused after {self._cancel_fails + 1} tries")
+        self._cancel_fails = 0
         if m:
             m.update(paused=True, quiet_since=None, pauses=int(m.get("pauses", 0)) + 1,
                      hold_until=time.time() + PAUSE_HOLD_S)   # even at night: someone is watching
@@ -536,6 +609,25 @@ class Engine:
                    "- restarted Plex while nobody is watching to clear its queue; the refresh "
                    "continues tonight")
         self.run_action("plex_drain", PlexManager.restart)
+
+    def _storage_check(self, fs: dict, now: float) -> None:
+        """New filesystem errors in the kernel log = a failing disk/SD card.
+        Said once, then at most hourly while the count keeps growing."""
+        f = self._fs
+        f["last"] = fs
+        n = int(fs.get("count") or 0)
+        grew = n > f["seen"]
+        f["seen"] = n
+        if not n or not grew:
+            return
+        if f["note"] is not None and now - f["note"] < FS_NOTE_S:
+            return
+        f["note"] = now
+        where = fs.get("mount")
+        self.event(f"Storage: {n:,} filesystem errors on {fs.get('dev')}"
+                   + (f" (holds {where})" if where else "")
+                   + " in the kernel log - that disk / SD card is damaged; files on it can "
+                   f"fail to open or save. Latest: {str(fs.get('sample', ''))[:90]}")
 
     def _pressure_check(self, now: float) -> None:
         from .plexhealth import pressure_problem

@@ -13,4 +13,5 @@ docker run --rm --init --name lanflix-test --device /dev/fuse --cap-add SYS_ADMI
   mkdir -p "/srv/media/Movies/Some Film (2020)" "/srv/media/TV Series" &&
   printf "\x1a\x45\xdf\xa3rest" > "/srv/media/Movies/Some Film (2020)/film.mkv" &&
   mkdir -p "/srv/media/Movies/Big Film (2021)" && head -c 100663296 /dev/urandom > "/srv/media/Movies/Big Film (2021)/big.mkv" &&
+  { mountpoint -q /sys/fs/fuse/connections || mount -t fusectl fusectl /sys/fs/fuse/connections 2>/dev/null || true; } &&
   chmod -R a+rX /app /srv && su tester -c "bash /kit/run-tests.sh"'

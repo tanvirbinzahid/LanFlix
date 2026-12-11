@@ -329,7 +329,10 @@ def is_reparse_point(path: Path) -> bool:
     """True when path exists and is a reparse point (junction/mount point)."""
     try:
         if os.name != "nt":                 # Linux: a FUSE mount is a mount point
-            return os.path.ismount(str(path))
+            # The kernel's mount table, not os.path.ismount(): that stats the
+            # mount itself, which blocks on a jammed rclone.
+            from .posix import is_mounted
+            return is_mounted(path)
         st = os.lstat(str(path))
         return bool(st.st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT)
     except (OSError, AttributeError):
@@ -557,3 +560,45 @@ if os.name != "nt":
 
     def run_ps(script: str, timeout: int = 15, as_json: bool = False):  # noqa: F811
         return {} if as_json else ""      # no PowerShell on Linux
+
+
+def foreign_path(p: str) -> bool:
+    """A library folder that belongs to ANOTHER computer of the same Plex
+    library (an E:\\Movies path seen from Linux, or /srv/... from Windows).
+    It can never exist here, so it is not 'missing'."""
+    p = str(p)
+    if os.name == "nt":
+        return p.startswith("/")
+    return not p.startswith("/")
+
+
+def library_folder_report(libs: list[dict], timeout: float = 3.0) -> dict[str, dict]:
+    """{library title: {'missing': [...], 'foreign': [...], 'unknown': bool}}.
+
+    Folder checks run on a helper thread with ONE overall time limit: these
+    folders live on the network mount, and a stuck mount must never freeze
+    the caller (the dashboard used to check them in its drawing loop - and
+    each check added one more stuck request to a jammed mount)."""
+    report: dict[str, dict] = {}
+    local: list[str] = []
+    for lb in libs or []:
+        paths = [str(x) for x in lb.get("paths", []) or []]
+        foreign = [x for x in paths if foreign_path(x)]
+        report[str(lb.get("title", ""))] = {"missing": [], "foreign": foreign, "unknown": False,
+                                            "_paths": [x for x in paths if x not in foreign]}
+        local += report[str(lb.get("title", ""))]["_paths"]
+    found: dict[str, bool] = {}
+
+    def _check():
+        for x in local:
+            found[x] = os.path.isdir(x)
+
+    t = threading.Thread(target=_check, daemon=True)
+    t.start()
+    t.join(timeout)
+    for r in report.values():
+        ps = r.pop("_paths")
+        if any(x not in found for x in ps):
+            r["unknown"] = True               # timed out: say "unknown", never "missing"
+        r["missing"] = [x for x in ps if found.get(x) is False]
+    return report

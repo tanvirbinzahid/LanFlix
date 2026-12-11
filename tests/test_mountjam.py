@@ -1,0 +1,163 @@
+"""Mount-jam detection, storage-error reporting, cancel retry, dashboard layout
+(2026-12-11: rclone held 93,092 unanswered requests while the listing probe
+said "healthy"; the SD card logged 6,196 F2FS errors nobody saw)."""
+import os
+import time
+
+import pytest
+
+from app import health
+
+
+def test_classify_jammed_beats_a_good_listing():
+    # the listing answers from rclone's memory - the waiting counter is the truth
+    assert health.classify(True, False, True, 19, 3.0, fuse_waiting=93092) == health.JAMMED
+    assert health.classify(True, False, True, 19, 3.0, fuse_waiting=40) == health.OK
+    assert health.classify(True, False, True, 19, 3.0, fuse_waiting=None) == health.OK
+    assert health.explain(health.JAMMED)["title"] == "MOUNT STUCK"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux mountinfo paths")
+def test_fuse_conn_id_from_mountinfo(tmp_path):
+    from app.rclone import fuse_conn_id
+    mi = tmp_path / "mountinfo"
+    mi.write_text(
+        "36 25 0:72 / /srv/media-mount rw,nosuid,nodev - fuse.rclone DhakaFlixAll: rw,user_id=0\n"
+        "37 25 179:33 / /var/lib/plex rw - f2fs /dev/block/dm-9 rw\n"
+        "38 25 0:80 / /srv/my\\040films rw - fuse.rclone X: rw\n", encoding="utf-8")
+    assert fuse_conn_id("/srv/media-mount", str(mi)) == "72"
+    assert fuse_conn_id("/srv/my films", str(mi)) == "80"
+    assert fuse_conn_id("/var/lib/plex", str(mi)) is None          # not FUSE
+    assert fuse_conn_id("/nowhere", str(mi)) is None
+
+
+def test_parse_fs_errors_counts_per_device():
+    from app.posix import parse_fs_errors
+    log = "\n".join([
+        "[432338.859023] F2FS-fs (dm-9): inconsistent node block, nid:269084",
+        "[432340.152969] F2FS-fs (dm-9): inconsistent node block, nid:269150",
+        "[432341.000000] EXT4-fs error (device sda1): ext4_find_entry:1455: reading directory",
+        "[432342.000000] Buffer I/O error on dev mmcblk1p2, logical block 0",
+        "[432343.000000] wlan0: connected",
+    ])
+    r = parse_fs_errors(log)
+    assert r["count"] == 2 and r["dev"] == "dm-9" and "inconsistent node block" in r["sample"]
+    assert parse_fs_errors("[1.0] all good\n") == {"count": 0}
+
+
+def test_folder_report_ignores_other_computers_paths(tmp_path):
+    from app.util import library_folder_report
+    here = tmp_path / "films"
+    here.mkdir()
+    other = "E:\\Movies" if os.name != "nt" else "/srv/media-mount/Movies"
+    gone = str(tmp_path / "gone")
+    rep = library_folder_report([{"title": "Movies", "paths": [str(here), other]},
+                                 {"title": "TV", "paths": [gone]}])
+    assert rep["Movies"] == {"missing": [], "foreign": [other], "unknown": False}
+    assert rep["TV"]["missing"] == [gone]
+
+
+def test_folder_report_times_out_as_unknown(monkeypatch, tmp_path):
+    from app import util
+    monkeypatch.setattr(util.os.path, "isdir", lambda p: time.sleep(2) or True)
+    p = str(tmp_path) if os.name != "nt" else "C:\\x"
+    rep = util.library_folder_report([{"title": "M", "paths": [p]}], timeout=0.2)
+    assert rep["M"]["unknown"] is True and rep["M"]["missing"] == []   # never "missing" on a timeout
+
+
+class _FakeEngine:
+    pass
+
+
+def _engine(monkeypatch):
+    from app import engine as eng
+    e = eng.Engine(heal=True)
+    events = []
+    monkeypatch.setattr(e, "event", events.append)
+    return e, events
+
+
+def test_jam_is_reset_after_grace_not_before(monkeypatch):
+    from app import engine as eng
+    from app import rclone
+    e, events = _engine(monkeypatch)
+    calls = []
+    monkeypatch.setattr(e, "run_action", lambda name, fn, done=None: calls.append(name) or True)
+    monkeypatch.setattr(eng, "load", lambda: {"auto_heal": True})
+    rclone.RcloneManager._stop_intent.clear()
+    st = {"health": {"state": "jammed", "fuse_waiting": 93092}}
+    t = [1000.0]
+    monkeypatch.setattr(eng.time, "monotonic", lambda: t[0])
+    e._auto_heal(st)
+    assert calls == []                                  # not on the first sight
+    t[0] += eng.JAM_HEAL_S + 1
+    e._auto_heal(st)
+    assert calls == ["remount_jam"] and "93,092" in events[-1]
+    t[0] += 1
+    e._auto_heal({"health": {"state": "ok"}})           # recovered: the clock resets
+    assert e._jam_since is None
+
+
+def test_failed_cancel_is_retried_and_not_recorded_as_paused(monkeypatch):
+    from app import engine as eng
+    from app import plexhealth as ph
+    e, events = _engine(monkeypatch)
+    marker = {"sections": ["1"], "paused": False}
+    saved = []
+    monkeypatch.setattr(ph, "refresh_marker", lambda: dict(marker))
+    monkeypatch.setattr(ph, "save_refresh_marker", lambda m: saved.append(m))
+    monkeypatch.setattr(ph, "metadata_active", lambda acts: True)
+    monkeypatch.setattr(ph, "background_work", lambda acts: True)
+    monkeypatch.setattr(ph, "summarize", lambda acts: "Updating Metadata x3")
+    answers = [{"ok": False, "msg": "cancel refused: Connection error: timed out"},
+               {"ok": False, "msg": "cancel refused: Connection error: timed out"},
+               {"ok": True, "msg": "cancelled"}]
+    monkeypatch.setattr(ph, "cancel_refresh", lambda: answers.pop(0))
+    res = {"blocked": 0, "sessions": 1}
+    now = 5000.0
+    e._write_guard(res, [{}], now)
+    assert saved == [] and "retrying every minute" in events[-1]
+    e._write_guard(res, [{}], now + 1)                  # inside the retry gap: nothing
+    assert len(answers) == 2
+    e._write_guard(res, [{}], now + eng.CANCEL_RETRY_S + 1)
+    assert saved == [] and len(events) == 1             # 2nd failure is not repeated
+    e._write_guard(res, [{}], now + 2 * eng.CANCEL_RETRY_S + 2)
+    assert saved and saved[-1]["paused"] is True
+    assert any("after 3 tries" in x for x in events)
+
+
+def test_storage_warning_once_then_hourly_when_growing(monkeypatch):
+    from app import engine as eng
+    e, events = _engine(monkeypatch)
+    fs = {"count": 206, "dev": "dm-9", "mount": "/var/lib/plexmediaserver", "sample": "F2FS-fs (dm-9): x"}
+    e._storage_check(fs, 100.0)
+    assert len(events) == 1 and "206" in events[0] and "/var/lib/plexmediaserver" in events[0]
+    e._storage_check({**fs, "count": 300}, 200.0)       # grew, but within the hour
+    assert len(events) == 1
+    e._storage_check({**fs, "count": 300}, 100.0 + eng.FS_NOTE_S + 1)   # same count: quiet
+    assert len(events) == 1
+    e._storage_check({**fs, "count": 6196}, 100.0 + eng.FS_NOTE_S + 2)
+    assert len(events) == 2 and "6,196" in events[1]
+
+
+@pytest.mark.parametrize("width", [40, 50, 80, 99, 100, 140])
+def test_dashboard_fits_every_width(width):
+    from app import tui
+    st = {"health": {"state": "jammed", "title": "MOUNT STUCK", "why": "x " * 80, "fuse_waiting": 93092,
+                     "cache": {"used_gb": 9.99, "limit_gb": 10.0, "pct": 99.9}},
+          "rclone": {"running": True}, "mount": {"healthy": False},
+          "plex": {"reachable": True, "running": True, "perf": {"state": "busy", "db_ms": 2862,
+                                                               "busy_with": "Updating Metadata x3"},
+                   "libraries": [{"title": "A very long library title indeed", "count": "16889"}]},
+          "link": {"remote": "DhakaFlixAll:", "target": "/srv/media-mount"},
+          "system": {"cpu_pct": 55, "memory": {"used_pct": 72}, "uptime_hours": 3, "hostname": "h",
+                     "storage": {"count": 6196, "dev": "dm-9", "mount": "/var/lib/plexmediaserver"}},
+          "_prefetch": {"t": time.time(), "streams": [{"title": "Poor Things", "pos": 0, "cached_to": 90 << 20,
+                                                      "need_bps": 300000, "speed_bps": 1700000}]}}
+    ev = ["2026-12-11 17:10:13  Mount stuck: rclone has not answered 93,092 file requests " + "y" * 200]
+    rows = tui.render(st, width, ev)
+    text = "\n".join("".join(t for t, _ in r) for r in rows)
+    for s in ("MOUNT STUCK", "93,092", "Poor Things", "6,196", "NOW PLAYING", "EVENTS"):
+        assert s in text, (width, s)
+    for r in rows[1:]:
+        assert sum(len(t) for t, _ in r) <= max(40, width), (width, "".join(t for t, _ in r))

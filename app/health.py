@@ -26,6 +26,7 @@ DEGRADED = "degraded"
 SLOW = "slow"
 RECONNECTING = "reconnecting"
 DISCONNECTED = "disconnected"
+JAMMED = "jammed"
 UNKNOWN = "unknown"
 
 # Listing slower than this (ms) reports SLOW even when it eventually answers.
@@ -34,6 +35,11 @@ SLOW_LISTING_MS = 2000.0
 # errors in the window downgrades OK → DEGRADED (remote is struggling).
 REMOTE_WINDOW_S = 300.0
 REMOTE_ERROR_LIMIT = 3
+# Unanswered FUSE requests (Linux, /sys/fs/fuse/connections/<id>/waiting).
+# Streaming keeps a few dozen in flight; the 2026-12-11 jam had 93,092. At this
+# many, every file read on the mount hangs while folder listings - served from
+# rclone's memory - still look fine, so the listing probe alone said "healthy".
+JAM_WAITING = int(os.environ.get("LANFLIX_JAM_WAITING", "1000") or 1000)
 _LOG_TS_RE = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
 
 
@@ -41,7 +47,8 @@ def classify(running: bool, stop_intent: bool, reparse: bool,
              count: int, latency_ms: float,
              slow_ms: float = SLOW_LISTING_MS,
              reconnecting: bool = False,
-             remote_errors: int = 0) -> str:
+             remote_errors: int = 0,
+             fuse_waiting: int | None = None) -> str:
     """Pure state machine — unit-testable, no I/O.
 
     count < 0 means the listing probe timed out (unresponsive mount);
@@ -55,6 +62,8 @@ def classify(running: bool, stop_intent: bool, reparse: bool,
         return DISCONNECTED
     if not reparse:
         return DISCONNECTED
+    if fuse_waiting is not None and fuse_waiting >= JAM_WAITING:
+        return JAMMED
     if count < 0:
         return SLOW
     if latency_ms > slow_ms:
@@ -83,6 +92,11 @@ def explain(state: str, *, stopped_by_user: bool = False,
         return {"title": "ATTENTION REQUIRED",
                 "why": f"Media mount is answering slowly ({lat} per listing). Streaming may buffer.",
                 "actions": ["open_logs"]}
+    if state == JAMMED:
+        return {"title": "MOUNT STUCK",
+                "why": "rclone stopped answering file reads (thousands of requests waiting) - "
+                       "films won't start. The watcher resets the mount automatically.",
+                "actions": ["start_rclone", "open_logs"]}
     if state == DEGRADED:
         return {"title": "ATTENTION REQUIRED",
                 "why": "Mount responds but the remote looks unhealthy (empty listing or repeated remote errors).",
@@ -122,7 +136,13 @@ class HealthModel:
         running = RcloneManager.is_running()
         reparse = is_reparse_point(mount) if running else False
         count, latency = -1, 0.0
-        if running and reparse:
+        waiting = None
+        if running and reparse and os.name != "nt":
+            from .rclone import fuse_waiting
+            waiting = fuse_waiting(mount)
+        if running and reparse and not (waiting is not None and waiting >= JAM_WAITING):
+            # (a jammed mount is not probed: the listing would only add one
+            # more stuck request to the pile)
             # Share the manager's probe lock: a listing already wedged
             # inside mount_healthy() must not get a second concurrent probe
             # stacked behind it (each timeout leaks an abandoned thread).
@@ -138,7 +158,7 @@ class HealthModel:
         remote_errors = self._recent_remote_errors()
         state = classify(running, stopped, reparse, count, latency,
                          reconnecting=self.reconnecting,
-                         remote_errors=remote_errors)
+                         remote_errors=remote_errors, fuse_waiting=waiting)
         now = time.monotonic()
         result = {
             "skipped": False,
@@ -149,6 +169,7 @@ class HealthModel:
             "count": count,
             "latency_ms": round(latency, 1) if count >= 0 else None,
             "remote_errors": remote_errors,
+            "fuse_waiting": waiting,
         }
         with self._lock:
             self._last_probe_monotonic = now
@@ -279,6 +300,7 @@ class HealthModel:
             "latency_ms": v.get("latency_ms"),
             "listing_count": v.get("count") if v.get("count", -1) >= 0 else None,
             "remote_errors": v.get("remote_errors", 0),
+            "fuse_waiting": v.get("fuse_waiting"),
             "rclone_uptime_s": self.rclone_uptime_s(),
             "last_check_ago_s": (round(time.monotonic() - last_probe, 1)
                                  if last_probe is not None else None),

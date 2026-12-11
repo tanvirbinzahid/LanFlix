@@ -63,6 +63,12 @@ DEFAULTS: dict = {
     # Plex. Higher = a blip is absorbed instead of surfacing as "file gone".
     "low_level_retries": 10,
     "retries": 5,
+    # A source server that stops answering must not hang a read for long:
+    # rclone's defaults (5 min idle x 10 low-level retries) let one stalled
+    # read block for ~50 min while Plex queued more behind it - on 2026-12-11
+    # the mount held 93,092 unanswered requests and every film froze.
+    "io_timeout": "60s",          # no data for this long = retry/fail the read
+    "conn_timeout": "15s",        # connecting to a source server
     # Behavior
     "close_to_tray": True,       # closing the window hides to tray instead of quitting
     "notifications": True,       # toast alerts on mount flap / action results
@@ -133,6 +139,8 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "prefetch_ahead": {"off", "2m", "5m", "10m", "20m"},
     "bwlimit": {"off", "1M", "5M", "10M", "25M", "50M", "100M"},
     "plex_scan_interval": {"6h", "12h", "24h"},
+    "io_timeout": {"30s", "60s", "2m", "5m"},
+    "conn_timeout": {"10s", "15s", "30s", "60s"},
     "plex_heavy_hours": {"0-6", "1-7", "2-8", "3-9", "23-7", "any"},
 }
 _RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive

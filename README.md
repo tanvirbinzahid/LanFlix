@@ -64,7 +64,8 @@ git clone https://github.com/tanvirbinzahid/LanFlix.git && cd LanFlix
 sudo ./install-linux.sh                 # rclone + fuse3 + Plex (verified download) + `lanflix`
 lanflix setup                           # wizard: server (HTTP/FTP) → mount folder → Plex
 lanflix service install --enable        # mount + auto-heal + Plex watchdog, survives reboots
-lanflix dashboard                       # live dashboard: health, pipeline, libraries, logs
+lanflix dashboard                       # live dashboard: mount, Plex, now playing, system, events
+                                        # (fits a phone held upright; ↑/↓ scroll, l logs, q quit)
 ```
 
 ```

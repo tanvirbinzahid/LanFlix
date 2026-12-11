@@ -110,6 +110,55 @@ def _fuse_unmount(mount: Path) -> bool:
     return not is_mounted(mount)
 
 
+def fuse_conn_id(mount, mountinfo: str = "/proc/self/mountinfo") -> str | None:
+    """The kernel's FUSE connection id for *mount* (the minor device number,
+    the folder name under /sys/fs/fuse/connections). Read from mountinfo, so
+    it never touches the mount itself - a jammed mount would hang a stat()."""
+    target = os.path.normpath(os.path.abspath(str(mount)))
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.split()
+                if len(p) < 5:
+                    continue
+                mp = p[4].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+                if mp == target and " - fuse" in line:
+                    major, _, minor = p[2].partition(":")
+                    return minor if major == "0" else None
+    except OSError:
+        pass
+    return None
+
+
+def fuse_waiting(mount) -> int | None:
+    """Requests the kernel sent to rclone that it has not answered yet.
+    A handful while streaming; thousands = rclone is jammed (every read on
+    the mount then hangs, even though cached folder listings still work)."""
+    cid = fuse_conn_id(mount)
+    if cid is None:
+        return None
+    try:
+        with open(f"/sys/fs/fuse/connections/{cid}/waiting", encoding="ascii") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return None
+
+
+def fuse_abort(mount) -> bool:
+    """Abort a jammed FUSE connection: every process waiting on it gets an
+    error at once instead of hanging forever (needs root). The mount is dead
+    afterwards - remount right after."""
+    cid = fuse_conn_id(mount)
+    if cid is None:
+        return False
+    try:
+        with open(f"/sys/fs/fuse/connections/{cid}/abort", "w", encoding="ascii") as f:
+            f.write("1")
+        return True
+    except OSError:
+        return False
+
+
 def _clear_stale_posix(mount: Path) -> str | None:
     """Linux: a mount point left by a crashed rclone answers every access
     with "Transport endpoint is not connected"; lazy-unmount it. The empty
@@ -185,6 +234,8 @@ def build_mount_args(settings: dict | None = None) -> list[str]:
         # (that is what let a flaky upstream empty library entries).
         "--low-level-retries", str(int(s.get("low_level_retries", 10) or 10)),
         "--retries", str(int(s.get("retries", 5) or 0)),
+        "--timeout", str(s.get("io_timeout", "60s")),
+        "--contimeout", str(s.get("conn_timeout", "15s")),
         "--log-level", "INFO",
         "--log-file", str(RCLONE_LOG),
         "--cache-dir", str(CACHE_DIR),
@@ -276,6 +327,9 @@ class RcloneManager:
             return False
         ttl = float(load().get("mount_ttl", 10))
 
+        if RcloneManager.jammed():
+            return False                   # listing would only add to the pile
+
         def _probe() -> bool:
             # A previous probe still wedged inside scandir ⇒ not healthy.
             if not RcloneManager._probe_lock.acquire(blocking=False):
@@ -286,6 +340,30 @@ class RcloneManager:
                 RcloneManager._probe_lock.release()
 
         return bool(RcloneManager._cache.get_or_set("mount_healthy", ttl, _probe))
+
+    @staticmethod
+    def jammed() -> bool:
+        """Linux: rclone is alive but has stopped answering (see fuse_waiting)."""
+        if os.name == "nt":
+            return False
+        from .health import JAM_WAITING
+        w = fuse_waiting(current_mount())
+        return w is not None and w >= JAM_WAITING
+
+    @staticmethod
+    def _replace_jammed() -> bool:
+        """A jammed mount found at start: release everything stuck on it and
+        clear it away, so start() mounts fresh instead of stacking a second
+        rclone onto the frozen one. True if it did something."""
+        if not RcloneManager.mount_processes() or not RcloneManager.jammed():
+            return False
+        mount = current_mount()
+        fuse_abort(mount)
+        terminate_pids([p["pid"] for p in RcloneManager.mount_processes()])
+        _fuse_unmount(mount)
+        wait_gone(lambda: RcloneManager.mount_processes(), timeout=15.0)
+        RcloneManager._cache.invalidate()
+        return True
 
     # ── lifecycle ──
     @staticmethod
@@ -358,7 +436,8 @@ class RcloneManager:
         with RcloneManager._start_lock:
             RcloneManager._stop_intent.clear()   # explicit start overrides stop intent
             RcloneManager._cache.invalidate()
-            if RcloneManager.mount_healthy():
+            replaced = RcloneManager._replace_jammed()
+            if not replaced and RcloneManager.mount_healthy():
                 return {"ok": True, "msg": "Already mounted"}
             retries = max(1, int(load().get("mount_retries", 3)))
             last = {"ok": False, "msg": "untried"}
@@ -367,6 +446,8 @@ class RcloneManager:
                     return {"ok": False, "msg": "Cancelled — mount was stopped"}
                 result = RcloneManager._spawn_and_wait(timeout)
                 if result["ok"]:
+                    if replaced:
+                        result = {**result, "msg": "replaced a stuck mount; " + str(result.get("msg", ""))}
                     return result
                 last = result
                 if attempt < retries:

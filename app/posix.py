@@ -177,3 +177,60 @@ def uptime_hours() -> float:
         return float(_read("/proc/uptime").split()[0]) / 3600.0
     except (OSError, ValueError):
         return 0.0
+
+
+_FS_ERR_RE = None
+
+
+def fs_errors(timeout: float = 5.0) -> dict | None:
+    """Filesystem / disk errors in the kernel log (Linux, needs root).
+
+    {'count', 'dev', 'mount', 'sample'} for the device with the most error
+    lines, {'count': 0} when the log is clean, None when it can't be read.
+    A damaged SD card shows up here long before anything else notices
+    (2026-12-11: 'F2FS-fs (dm-9): inconsistent node block' x 6,196 while Plex
+    only reported odd "Invalid argument" errors and films stopped starting)."""
+    import subprocess
+    try:
+        r = subprocess.run(["dmesg"], capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return parse_fs_errors(r.stdout.decode("utf-8", "replace"))
+
+
+def parse_fs_errors(text: str) -> dict:
+    """Count kernel-log filesystem/disk error lines per device (see fs_errors)."""
+    global _FS_ERR_RE
+    import re
+    if _FS_ERR_RE is None:
+        _FS_ERR_RE = re.compile(
+            r"(?:F2FS-fs|EXT4-fs error|EXT4-fs warning|XFS|BTRFS error|FAT-fs|exFAT-fs)"
+            r"\s*\((?P<dev>[\w.-]+)\)|(?:Buffer )?I/O error,? (?:on )?dev(?:ice)? (?P<dev2>[\w.-]+)")
+    counts: dict[str, int] = {}
+    sample: dict[str, str] = {}
+    for line in text.splitlines():
+        m = _FS_ERR_RE.search(line)
+        if not m:
+            continue
+        dev = (m.group("dev") or m.group("dev2") or "?").rstrip(",:")
+        counts[dev] = counts.get(dev, 0) + 1
+        sample[dev] = line.split("]", 1)[-1].strip()[:160]
+    if not counts:
+        return {"count": 0}
+    dev = max(counts, key=counts.get)
+    return {"count": counts[dev], "dev": dev, "mount": _mount_of_dev(dev), "sample": sample[dev]}
+
+
+def _mount_of_dev(dev: str) -> str | None:
+    """Where /dev/.../<dev> is mounted (first match in this process's view)."""
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.split()
+                if len(p) > 1 and p[0].rsplit("/", 1)[-1] == dev:
+                    return p[1].replace("\\040", " ")
+    except OSError:
+        pass
+    return None

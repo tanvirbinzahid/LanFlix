@@ -114,6 +114,9 @@ $rcloneArgs = @(
     # app/rclone.py build_mount_args).
     "--low-level-retries",  "10",
     "--retries",            "5",
+    # A stalled source must not hang a read for ~50 min (mirrors app/rclone.py).
+    "--timeout",            $(if ($settings.io_timeout) { $settings.io_timeout } else { "60s" }),
+    "--contimeout",         $(if ($settings.conn_timeout) { $settings.conn_timeout } else { "15s" }),
     "--log-level", "INFO",
     "--log-file",  "$root\rclone-mount.log",
     "--cache-dir", "$root\.rclone-cache",
