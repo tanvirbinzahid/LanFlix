@@ -64,8 +64,16 @@ git clone https://github.com/tanvirbinzahid/LanFlix.git && cd LanFlix
 sudo ./install-linux.sh                 # rclone + fuse3 + Plex (verified download) + `lanflix`
 lanflix setup                           # wizard: server (HTTP/FTP) → mount folder → Plex
 lanflix service install --enable        # mount + auto-heal + Plex watchdog, survives reboots
-lanflix dashboard                       # live dashboard: mount, Plex, now playing, system, events
-                                        # (fits a phone held upright; ↑/↓ scroll, l logs, q quit)
+lanflix dashboard                       # live dashboard with 6 screens (keys 1-6 or Tab):
+                                        #  1 Overview  mount, Plex, now playing, system, events
+                                        #  2 Sources   the servers inside the mount: test, add, edit,
+                                        #              delete, take in/out of the mount, remount
+                                        #  3 Browse    walk the mount's folders (or one server);
+                                        #              n / A turn a folder into a Plex library
+                                        #  4 Plex      libraries: scan, add, rename, change folders, delete
+                                        #  5 Links     which remote mounts where: add, edit, activate, delete
+                                        #  6 Logs      rclone / Plex / LANflix events
+                                        # fits a phone held upright; every change asks first
 ```
 
 ```
@@ -84,7 +92,8 @@ lanflix dashboard                       # live dashboard: mount, Plex, now playi
 | | |
 |---|---|
 | `status` · `health` · `doctor` | overview, mount verdict, environment check |
-| `server add http\|ftp` · `link add\|use\|edit` | sources and which one is mounted where |
+| `server add http\|ftp` · `server edit\|remove\|test` · `server include\|exclude NAME` | sources; include/exclude changes which servers the mounted union merges (remount to apply) |
+| `link add\|use\|edit\|remove` | which remote is mounted where |
 | `mount` · `unmount` · `remount` | with the same safety rules as Windows |
 | `plex start\|stop\|restart\|libraries\|scan\|add\|edit\|remove\|open\|trash` | Plex control and library management |
 | `settings set\|preset` · `quicklinks` · `logs -f` | settings, shortcuts, rclone/Plex/event logs |

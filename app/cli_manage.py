@@ -33,8 +33,11 @@ def server_list(_a) -> int:
         print("  No servers yet. Add one:  lanflix server add http NAME URL")
         return 0
     live = {m["remote"].split(":")[0] for m in RcloneManager.live_mounts()}
+    tree = remotes.source_tree(links.active_remote())
+    inside = {r["name"] for r in tree["rows"]}
     table([[r["name"], r.get("type", ""), r.get("url") or r.get("host") or "",
-            c("● mounted", "ok") if r["name"] in live else ""] for r in rows],
+            c("● mounted", "ok") if r["name"] in live else
+            (c("in mount", "accent") if r["name"] in inside else "")] for r in rows],
           ["NAME", "TYPE", "ENDPOINT", ""])
     return 0
 
@@ -53,6 +56,43 @@ def server_add(a) -> int:
     if rc == 0:
         print(c(f"\n  Next: lanflix link add {a.name} {r['remote']} ~/media-mount/{a.name}", "dim"))
     return rc
+
+
+def server_edit(a) -> int:
+    spec = {"address": a.address, "port": a.port or "", "tls": a.tls}
+    if a.user:
+        spec["user"] = a.user
+        spec["password"] = (sys.stdin.readline().rstrip("\n") if a.password_stdin
+                            else getpass.getpass(f"FTP password for {a.user} (empty = keep): "))
+    print("  Testing the new address…")
+    return result(remotes.edit_server(a.name, spec))
+
+
+def server_remove(a) -> int:
+    return result(remotes.remove_server(a.name))
+
+
+def server_test(a) -> int:
+    from .rclone import remote_info
+    names = a.names or [r["name"] for r in remote_info() if r.get("type") in remotes.KINDS]
+    bad = 0
+    for n in names:
+        r = remotes.check_server(n)
+        bad += not r["ok"]
+        out(OK if r["ok"] else BAD, f"{n}: {r['msg']}" + (f" ({r['ms']} ms)" if r.get("ms") is not None else ""))
+    return 1 if bad else 0
+
+
+def _group(a) -> str:
+    return a.group or links.active_remote().split(":", 1)[0]
+
+
+def server_include(a) -> int:
+    return result(remotes.set_member(_group(a), a.name, True))
+
+
+def server_exclude(a) -> int:
+    return result(remotes.set_member(_group(a), a.name, False))
 
 
 # ── mount links (Links page) ────────────────────────────────────────────
@@ -337,10 +377,11 @@ def plex_can_read(path: str) -> bool | None:
     return True
 
 
-def _check_folders(paths: list[str]) -> list[str] | None:
+def check_folders(paths: list[str]) -> tuple[list[str] | None, str]:
     """Normalise library folders and refuse ones Plex could never read.
     Folders on the media mount are left to the mount guard (they may be
-    briefly missing while it reconnects); local ones must exist now."""
+    briefly missing while it reconnects); local ones must exist now.
+    Returns (folders, "") or (None, why). Prints nothing (dashboard + CLI)."""
     from .plexm import _on_media_mount
     good = []
     for raw in paths:
@@ -353,16 +394,23 @@ def _check_folders(paths: list[str]) -> list[str] | None:
             good.append(p)
             continue
         if not os.path.isdir(p):
-            out(BAD, f"folder not found: {p}")
-            return None
-        readable = plex_can_read(p)
-        if readable is False:
-            out(BAD, f"the plex user cannot read {p}")
-            print(c("    fix: chmod o+rx on it (and o+x on its parents), or add plex to the "
-                    "folder's group:  usermod -a -G <group> plex", "dim"))
-            return None
-        out(OK, f"local folder {p}")
+            return None, f"folder not found: {p}"
+        if plex_can_read(p) is False:
+            return None, (f"the plex user cannot read {p} - fix: chmod o+rx on it (and o+x on its "
+                          "parents), or add plex to the folder's group:  usermod -a -G <group> plex")
         good.append(p)
+    return good, ""
+
+
+def _check_folders(paths: list[str]) -> list[str] | None:
+    good, why = check_folders(paths)
+    if good is None:
+        out(BAD, why)
+        return None
+    from .plexm import _on_media_mount
+    for p in good:
+        if not _on_media_mount(p):
+            out(OK, f"local folder {p}")
     return good
 
 

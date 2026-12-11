@@ -542,7 +542,10 @@ class RcloneManager:
 # remote (including obscured passwords/tokens for some backends) — this
 # whitelist is applied while parsing so credential values are never kept,
 # never logged, never displayed. The app still never opens rclone.conf itself.
-_REMOTE_INFO_KEYS = ("type", "url", "host", "vendor")
+_REMOTE_INFO_KEYS = ("type", "url", "host", "vendor", "port", "user", "explicit_tls",
+                     # union/combine members and an alias's target: remote
+                     # references only (a value holding a password is dropped)
+                     "upstreams", "remote")
 
 
 def remote_info() -> list[dict]:
@@ -576,7 +579,10 @@ def remote_info() -> list[dict]:
             k, _, v = ln.partition("=")
             k = k.strip().lower()
             if k in _REMOTE_INFO_KEYS:
-                cur[k] = v.strip()
+                v = v.strip()
+                if k in ("upstreams", "remote") and re.search(r"pass|token|key=", v, re.I):
+                    continue                  # inline connection string with a secret
+                cur[k] = v
         return [d for d in out if d.get("type") or d.get("url")]
 
     return list(RcloneManager._cache.get_or_set("remote_info", 60.0, _get))

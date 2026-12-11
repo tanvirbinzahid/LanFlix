@@ -164,3 +164,274 @@ def add_server(spec: dict) -> dict:
     RcloneManager._cache.invalidate("remote_info")
     return {"ok": True, "msg": f"Added '{srv['name']}' ({srv['kind'].upper()}). {msg}",
             "name": srv["name"], "remote": remote, "folders": folders}
+
+
+# ── sources of the mount: union/combine members ──────────────────────────
+# The mounted remote is usually a UNION ("DhakaFlixAll: = DhakaFlix: +
+# DhakaFlix7: + …") or a COMBINE ("BDFlixNested: = BDFlix=BDFlix: …"). Its
+# member list is one config value, `upstreams`, changed only through
+# `rclone config update` (this app never writes rclone.conf itself). rclone
+# reads it when the mount starts, so a change applies at the next remount.
+GROUP_TYPES = ("union", "combine")
+LEAF_TYPES = ("http", "ftp", "sftp", "webdav", "smb", "local", "alias")
+
+
+def split_upstreams(value: str) -> list[str]:
+    """`a: "b:with space:ro" c:` -> ['a:', 'b:with space:ro', 'c:'] (rclone's
+    quoting: tokens are space separated, double quotes keep spaces)."""
+    out, cur, quoted = [], "", False
+    for ch in str(value or ""):
+        if ch == '"':
+            quoted = not quoted
+        elif ch.isspace() and not quoted:
+            if cur:
+                out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur:
+        out.append(cur)
+    return out
+
+
+def join_upstreams(tokens: list[str]) -> str:
+    return " ".join(f'"{t}"' if any(c.isspace() for c in t) else t for t in tokens)
+
+
+def token_remote(token: str, group_type: str) -> str:
+    """Remote NAME a member token points at: 'X:' / 'X:path:ro' (union),
+    'dir=X:path' (combine)."""
+    t = token.split("=", 1)[1] if group_type == "combine" and "=" in token else token
+    return t.split(":", 1)[0]
+
+
+def _info_by_name() -> dict[str, dict]:
+    from .rclone import remote_info
+    return {r["name"]: r for r in remote_info()}
+
+
+def source_tree(root: str) -> dict:
+    """What the mount *root* ('DhakaFlixAll:' or a plain remote) is made of.
+
+    {root, type, rows:[{name, type, url, depth, parent, member}], others:[…]}
+    rows walk the members (nested groups indented, depth 0 = direct member);
+    `others` are configured leaf servers the mount does not include."""
+    info = _info_by_name()
+    name = str(root or "").split(":", 1)[0]
+    top = info.get(name, {"name": name, "type": "?"})
+    rows: list[dict] = []
+    used: set[str] = {name}
+
+    def walk(group: dict, depth: int):
+        gtype = group.get("type", "")
+        for tok in split_upstreams(group.get("upstreams", "")):
+            rn = token_remote(tok, gtype)
+            r = info.get(rn, {"name": rn, "type": "missing"})
+            rows.append({"name": rn, "type": r.get("type", "?"), "url": _endpoint(r),
+                         "depth": depth, "parent": group["name"], "token": tok, "member": True})
+            if rn in used:
+                continue                       # a loop in the config: show, don't recurse
+            used.add(rn)
+            if r.get("type") in GROUP_TYPES:
+                walk(r, depth + 1)
+
+    if top.get("type") in GROUP_TYPES:
+        walk(top, 0)
+    others = [{"name": r["name"], "type": r.get("type", ""), "url": _endpoint(r), "depth": 0,
+               "parent": "", "token": "", "member": False}
+              for r in info.values()
+              if r["name"] not in used and r.get("type") in ("http", "ftp", "sftp", "webdav", "smb")]
+    return {"root": name, "type": top.get("type", "?"), "url": _endpoint(top),
+            "rows": rows, "others": sorted(others, key=lambda r: r["name"].lower())}
+
+
+def _endpoint(r: dict) -> str:
+    if r.get("url"):
+        return r["url"]
+    if r.get("host"):
+        return f"ftp://{r['host']}" + (f":{r['port']}" if r.get("port") not in (None, "", "21") else "")
+    return r.get("remote", "")
+
+
+def _config_update(name: str, pairs: dict) -> tuple[bool, str]:
+    args = [_rclone(), "config", "update", name] + [f"{k}={v}" for k, v in pairs.items()]
+    args += ["--non-interactive", "--no-obscure"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=30,
+                           creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"rclone config update failed: {e}"
+    if r.returncode != 0:
+        return False, "rclone config update failed: " + (r.stderr or "").strip()[-200:]
+    _forget_remotes()
+    return True, ""
+
+
+def _forget_remotes():
+    from .rclone import RcloneManager
+    RcloneManager._cache.invalidate("remotes")
+    RcloneManager._cache.invalidate("remote_info")
+
+
+def set_member(group: str, server: str, present: bool) -> dict:
+    """Add *server* to (or drop it from) the union/combine *group*."""
+    if SELFTEST:
+        return {"ok": True, "msg": "[selftest] members not changed"}
+    info = _info_by_name()
+    g = info.get(group)
+    if not g or g.get("type") not in GROUP_TYPES:
+        return {"ok": False, "msg": f"'{group}' is not a union/combine remote"}
+    if server not in info:
+        return {"ok": False, "msg": f"no server named '{server}'"}
+    if server == group:
+        return {"ok": False, "msg": "a group cannot contain itself"}
+    gtype = g["type"]
+    toks = split_upstreams(g.get("upstreams", ""))
+    have = [t for t in toks if token_remote(t, gtype) == server]
+    if present:
+        if have:
+            return {"ok": True, "msg": f"'{server}' is already in {group}"}
+        toks.append(f"{server}={server}:" if gtype == "combine" else f"{server}:")
+    else:
+        if not have:
+            return {"ok": True, "msg": f"'{server}' is not in {group}"}
+        toks = [t for t in toks if t not in have]
+        if not toks:
+            return {"ok": False, "msg": f"{group} needs at least one source - add another first"}
+    ok, err = _config_update(group, {"upstreams": join_upstreams(toks)})
+    if not ok:
+        return {"ok": False, "msg": err}
+    verb = "added to" if present else "taken out of"
+    return {"ok": True, "msg": f"'{server}' {verb} {group} - remount to apply", "remount": True}
+
+
+def references(name: str) -> list[str]:
+    """Who points at remote *name*: groups, aliases and mount links."""
+    from . import links
+    refs = []
+    for r in _info_by_name().values():
+        if r.get("type") in GROUP_TYPES and any(
+                token_remote(t, r["type"]) == name for t in split_upstreams(r.get("upstreams", ""))):
+            refs.append(f"group {r['name']}")
+        if r.get("type") == "alias" and str(r.get("remote", "")).split(":", 1)[0] == name:
+            refs.append(f"alias {r['name']}")
+    for lk in links.load_links()["links"]:
+        if lk["remote"].split(":", 1)[0] == name:
+            refs.append(f"link {lk['name']}")
+    return refs
+
+
+def remove_server(name: str) -> dict:
+    """Delete a source: take it out of every union/combine, then delete the
+    remote. Refused while an alias or a mount link still uses it, or when it
+    is the last member of a group."""
+    if SELFTEST:
+        return {"ok": True, "msg": "[selftest] server not removed"}
+    info = _info_by_name()
+    if name not in info:
+        return {"ok": False, "msg": f"no server named '{name}'"}
+    refs = references(name)
+    hard = [r for r in refs if not r.startswith("group ")]
+    if hard:
+        return {"ok": False, "msg": f"'{name}' is still used by {', '.join(hard)}"}
+    groups = [r.split(" ", 1)[1] for r in refs if r.startswith("group ")]
+    for g in groups:
+        r = set_member(g, name, False)
+        if not r["ok"]:
+            return r
+    try:
+        r = subprocess.run([_rclone(), "config", "delete", name], capture_output=True, text=True,
+                           timeout=30, creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "msg": f"rclone config delete failed: {e}"}
+    if r.returncode != 0:
+        return {"ok": False, "msg": "rclone config delete failed: " + (r.stderr or "").strip()[-200:]}
+    _forget_remotes()
+    tail = f" (taken out of {', '.join(groups)} - remount to apply)" if groups else ""
+    return {"ok": True, "msg": f"Removed '{name}'{tail}", "remount": bool(groups)}
+
+
+def edit_server(name: str, spec: dict) -> dict:
+    """Point an http/ftp source at a new address (port/user/password/tls for
+    FTP). The new address is tested first; nothing changes if it fails."""
+    info = _info_by_name().get(name)
+    if not info:
+        return {"ok": False, "msg": f"no server named '{name}'"}
+    kind = info.get("type", "")
+    if kind not in KINDS:
+        return {"ok": False, "msg": f"only http/ftp sources can be edited here ('{name}' is {kind})"}
+    full = {"name": name, "kind": kind, "address": spec.get("address") or _endpoint(info),
+            "port": spec.get("port") or info.get("port") or "", "user": spec.get("user") or info.get("user") or "",
+            "password": spec.get("password") or "", "tls": spec.get("tls", info.get("explicit_tls") == "true")}
+    srv, err = parse_server(full)
+    if srv is None:
+        return {"ok": False, "msg": err}
+    if SELFTEST:
+        return {"ok": True, "msg": "[selftest] server not changed"}
+    keep_pass = kind == "ftp" and not spec.get("password") and srv["user"] == (info.get("user") or "anonymous")
+    obscured = "" if kind == "http" or keep_pass else _obscure(srv["password"])
+    if not keep_pass:
+        ok, msg, _n = test_connection(srv, obscured)
+        if not ok:
+            return {"ok": False, "msg": msg}
+    else:
+        msg = "address saved (password unchanged, not re-tested)"
+    pairs = _options(srv, obscured)
+    if keep_pass:
+        pairs.pop("pass", None)
+    if kind == "ftp":
+        pairs["explicit_tls"] = "true" if srv["tls"] else "false"
+    ok, err = _config_update(name, pairs)
+    if not ok:
+        return {"ok": False, "msg": err}
+    return {"ok": True, "msg": f"'{name}' updated. {msg} - remount to apply", "remount": True}
+
+
+def check_server(name: str) -> dict:
+    """Reachability of one configured source: list its root, timed."""
+    import time
+    if SELFTEST:
+        return {"ok": True, "msg": "[selftest]", "ms": 0, "folders": 0}
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run([_rclone(), "lsf", f"{name}:", "--dirs-only", "--max-depth", "1",
+                            "--contimeout", "8s", "--timeout", "15s",
+                            "--low-level-retries", "1", "--retries", "1"],
+                           capture_output=True, text=True, timeout=40,
+                           creationflags=CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "msg": "no answer in 40 s", "ms": None, "folders": 0}
+    except OSError as e:
+        return {"ok": False, "msg": str(e), "ms": None, "folders": 0}
+    ms = int((time.monotonic() - t0) * 1000)
+    if r.returncode != 0:
+        err = [ln for ln in (r.stderr or "").splitlines() if "ERROR" in ln or "Failed" in ln]
+        detail = re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \w+\s*:\s*", "",
+                        (err[-1] if err else (r.stderr or "").strip()[-160:]).strip())
+        return {"ok": False, "msg": detail or f"rclone exit {r.returncode}", "ms": ms, "folders": 0}
+    n = len([ln for ln in (r.stdout or "").splitlines() if ln.strip()])
+    return {"ok": True, "msg": f"{n} folders", "ms": ms, "folders": n}
+
+
+def list_dir(remote: str, path: str = "", timeout: float = 45) -> tuple[list[dict] | None, str]:
+    """One folder of a remote (not the mount): [{name, dir, size}], or (None, error)."""
+    import json as _json
+    target = remote.rstrip("/") if not path else (remote if remote.endswith(":") else remote + "/") + path.strip("/")
+    try:
+        r = subprocess.run([_rclone(), "lsjson", target, "--max-depth", "1", "--no-modtime",
+                            "--no-mimetype", "--contimeout", "8s", "--timeout", "20s",
+                            "--low-level-retries", "1", "--retries", "1"],
+                           capture_output=True, text=True, timeout=timeout,
+                           creationflags=CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return None, f"no answer in {timeout:.0f} s"
+    except OSError as e:
+        return None, str(e)
+    if r.returncode != 0:
+        return None, ((r.stderr or "").strip().splitlines() or [f"rclone exit {r.returncode}"])[-1][-160:]
+    try:
+        items = _json.loads(r.stdout or "[]")
+    except ValueError:
+        return None, "unreadable listing"
+    return [{"name": i.get("Name", ""), "dir": bool(i.get("IsDir")), "size": i.get("Size")}
+            for i in items], ""

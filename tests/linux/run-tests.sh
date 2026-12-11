@@ -88,6 +88,7 @@ chk "logs rclone --level error" $L logs rclone --level error -n 5
 
 . /kit/prefetch-tests.sh
 . /kit/jam-tests.sh
+. /kit/manage-tests.sh
 
 echo "== switching links + safety"
 chk "link use web remounts onto the HTTP server" $L link use web

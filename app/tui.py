@@ -22,6 +22,7 @@ SPARK = "▁▂▃▄▅▆▇█"
 KEYS = ("[m]ount [u]nmount [r]emount · [p]lex [P] restart · [s]can · [t]rash guard · "
         "[a]uto-heal · [l]ogs · [q]uit")
 KEYS_SHORT = "m/u/r mount  p/P plex  s scan  l logs  q quit"
+NAV = "1-6 / Tab: switch screen · q quit"
 STATE_STYLE = {"ok": "ok", "slow": "warn", "degraded": "warn", "reconnecting": "accent",
                "disconnected": "bad", "jammed": "bad", "unknown": "dim"}
 TWO_COL = 100            # columns needed for the side-by-side layout
@@ -308,16 +309,33 @@ def _events_panel(events: list[str], w: int, n: int) -> list[Row]:
 
 
 # ── whole screen ──────────────────────────────────────────────────────────
-def render(st: dict | None, width: int, events: list[str], flash: str = "",
-           heal: bool = True, busy: bool = False) -> list[Row]:
-    W = max(40, width)
-    rows: list[Row] = []
+def header(st: dict | None, W: int, heal: bool, busy: bool) -> Row:
     now = time.strftime("%H:%M:%S")
     host = (st or {}).get("system", {}).get("hostname", "")
     mode = ("AUTO-HEAL" if heal else "monitor") + (" · working…" if busy else "")
     left = f" ▶ LANflix {__version__}" + (f" · {host}" if host and W >= 60 else "")
     right = f"{mode}  {now} "
-    rows.append([(left, "bar"), (" " * max(1, W - len(left) - len(right)), "bar"), (right, "bar")])
+    return [(left, "bar"), (" " * max(1, W - len(left) - len(right)), "bar"), (right, "bar")]
+
+
+TABS = (("overview", "Overview", "Home"), ("sources", "Sources", "Src"), ("browse", "Browse", "Files"),
+        ("plex", "Plex", "Plex"), ("links", "Links", "Links"), ("logs", "Logs", "Logs"))
+
+
+def tab_bar(active: str, W: int) -> Row:
+    long_ = sum(len(t[1]) + 4 for t in TABS) + 2 <= W
+    row: Row = [(" ", "")]
+    for i, (key, lng, short) in enumerate(TABS, start=1):
+        label = f" {i} {lng if long_ else short} "
+        row.append((label, "accent_b" if key == active else "dim"))
+        row.append((" " if long_ else "", ""))
+    return row
+
+
+def render(st: dict | None, width: int, events: list[str], flash: str = "",
+           heal: bool = True, busy: bool = False, chrome: bool = True) -> list[Row]:
+    W = max(40, width)
+    rows: list[Row] = [header(st, W, heal, busy)]
     if not st:
         rows.append([])
         rows.append([("  collecting status…", "dim")])
@@ -349,7 +367,10 @@ def render(st: dict | None, width: int, events: list[str], flash: str = "",
         rows += _events_panel(events, W, 6)
     if flash:
         rows.append([("  " + flash, "accent")])
-    rows.append([("  " + (KEYS if W >= len(KEYS) + 2 else KEYS_SHORT), "dim")])
+    if chrome:
+        rows.append([("  " + (KEYS if W >= len(KEYS) + 2 else KEYS_SHORT), "dim")])
+    else:
+        rows = rows[1:]                              # the live dashboard draws its own header
     return [_cut(r, W) for r in rows]
 
 
@@ -400,18 +421,37 @@ def _sys_extras(st: dict, storage) -> None:
         sysi["storage"] = storage
 
 
+def norm_key(k, keymap: dict) -> str | None:
+    """curses get_wch() result -> "UP" / "ENTER" / "a" … (None = ignore)."""
+    if isinstance(k, str):
+        if k in ("\n", "\r"):
+            return "ENTER"
+        if k == "\t":
+            return "TAB"
+        if k == "\x1b":
+            return "ESC"
+        if k in ("\x7f", "\x08"):
+            return "BACK"
+        return k if k.isprintable() else None
+    return keymap.get(k)
+
+
 class Dashboard:
     FOLDER_EVERY_S = 60.0          # library folder checks: once a minute is plenty
     STORAGE_EVERY_S = 600.0        # kernel-log scan for disk errors
 
     def __init__(self, heal: bool, interval: float):
+        from .tui_views import BrowseView, LinksView, PlexView, SourcesView
         self.engine = Engine(heal=heal)
         self.interval = interval
         self.snapshot: dict | None = None
         self.flash = ""
         self.flash_until = 0.0
-        self.view = "main"
+        self.tab = "overview"
         self.log_tab = 0
+        self.modal = None                # a Form / Confirm on top of the screen
+        self.scroll = 0
+        self.views = {v.name: v for v in (SourcesView(), BrowseView(), PlexView(), LinksView())}
         self._folders: dict = {}
         self._folders_at = 0.0
         self._storage = None
@@ -445,10 +485,45 @@ class Dashboard:
                 self.say(f"status error: {e}")
             self._stop.wait(self.interval)
 
+    # ── the `ui` interface the management views use ──
     def say(self, msg: str):
-        self.flash, self.flash_until = msg, time.monotonic() + 6
+        self.flash, self.flash_until = msg, time.monotonic() + 8
 
-    def act(self, key: str):
+    def act(self, name: str, fn, then=None) -> bool:
+        def done(r):
+            if then:
+                then(r)
+            else:
+                self.say(f"{name}: {r.get('msg', '')}")
+        if self.engine.run_action(name, fn, done):
+            self.say(f"{name}…")
+            return True
+        self.say("another action is still running - try again in a moment")
+        return False
+
+    def ask(self, form):
+        self.modal = form
+
+    def confirm(self, msg: str, yes, title: str = "CONFIRM"):
+        from .tui_views import Confirm
+        self.modal = Confirm(msg, yes, title)
+
+    def goto(self, tab: str, **kw):
+        self.tab, self.scroll = tab, 0
+        v = self.views.get(tab)
+        if tab == "browse" and kw:
+            v.open(self, **kw)
+        elif v:
+            v.on_show(self)
+
+    def after_remount(self, r: dict):
+        self.say(f"remount: {r.get('msg', '')}")
+        if r.get("ok"):
+            self.views["sources"].pending = False
+            self.views["sources"].tree.refresh()
+
+    # ── keys ──
+    def overview_key(self, key: str):
         from .plexm import PlexManager
         from .rclone import RcloneManager
         acts = {"m": ("mount", lambda: RcloneManager.start()),
@@ -461,23 +536,88 @@ class Dashboard:
         if key == "a":
             self.engine.heal = not self.engine.heal
             self.say("auto-heal " + ("ON" if self.engine.heal else "OFF (monitor only)"))
+        elif key == "l":
+            self.goto("logs")
         elif key in acts:
-            name, fn = acts[key]
-            if self.engine.run_action(name, fn, lambda r: self.say(f"{name}: {r.get('msg', '')}")):
-                self.say(f"{name}…")
+            self.act(*acts[key])
+
+    def key(self, k: str) -> bool:
+        """Handle one key. False = quit."""
+        if self.modal is not None:
+            if self.modal.key(k) in ("done", "cancel"):
+                self.modal = None
+            return True
+        names = [t[0] for t in TABS]
+        if k == "q":
+            return False
+        if k in "123456" and len(k) == 1:
+            self.goto(names[int(k) - 1])
+        elif k in ("TAB", "BTAB"):
+            i = names.index(self.tab) + (1 if k == "TAB" else -1)
+            self.goto(names[i % len(names)])
+        elif k == "ESC":
+            self.goto("overview")
+        elif self.tab == "overview":
+            if k in ("DOWN", "j"):
+                self.scroll += 1
+            elif k in ("UP", "k"):
+                self.scroll = max(0, self.scroll - 1)
             else:
-                self.say("another action is still running")
+                self.overview_key(k)
+        elif self.tab == "logs":
+            if k in ("RIGHT", "LEFT"):
+                self.log_tab = (self.log_tab + (1 if k == "RIGHT" else -1)) % 3
+            elif k == "l":
+                self.goto("overview")
+        else:
+            self.views[self.tab].key(self, k)
+        return True
+
+    # ── drawing ──
+    def screen(self, w: int, h: int) -> list[Row]:
+        """Everything on screen, h rows max (header + tabs + body + footer)."""
+        W = max(40, w)
+        flash = self.flash if time.monotonic() < self.flash_until else ""
+        top = [header(self.snapshot, W, self.engine.heal, self.engine.busy), tab_bar(self.tab, W)]
+        focus = None
+        if self.tab == "overview":
+            body = render(self.snapshot, W, recent_events(12), "", self.engine.heal, self.engine.busy,
+                          chrome=False)
+            help_ = KEYS if W >= len(KEYS) + 2 else KEYS_SHORT
+        elif self.tab == "logs":
+            body = self.log_rows(W, h)[1:]
+            help_ = "←→ log source · l / Esc back"
+        else:
+            v = self.views[self.tab]
+            body, focus = v.rows(self, W, h)
+            help_ = v.help
+        foot: list[Row] = []
+        if flash:
+            foot += [[("  " + ln, "accent")] for ln in textwrap.wrap(flash, W - 2)[:2]]
+        foot += [[("  " + ln, "dim")] for ln in textwrap.wrap(help_ + " · " + NAV, W - 2)]
+        modal = self.modal.rows(W) if self.modal is not None else []
+        room = max(1, h - len(top) - len(foot) - len(modal))
+        if focus is not None:                        # keep the selected line in view
+            if focus < self.scroll:
+                self.scroll = focus
+            elif focus >= self.scroll + room:
+                self.scroll = focus - room + 1
+        self.scroll = max(0, min(self.scroll, max(0, len(body) - room)))
+        body = body[self.scroll:self.scroll + room]
+        body += [[]] * (room - len(body)) if modal else []
+        return [_cut(r, W) for r in top + body + modal + foot][:h]
 
     def run(self, stdscr):
         import curses
         curses.curs_set(0)
         stdscr.timeout(400)
+        stdscr.keypad(True)
         curses.start_color()
         curses.use_default_colors()
         pal = {"ok": curses.COLOR_GREEN, "warn": curses.COLOR_YELLOW, "bad": curses.COLOR_RED,
                "accent": curses.COLOR_CYAN, "title": curses.COLOR_MAGENTA, "head": curses.COLOR_CYAN,
                "frame": curses.COLOR_BLUE}
-        attr = {"": curses.A_NORMAL, "dim": curses.A_DIM}
+        attr = {"": curses.A_NORMAL, "dim": curses.A_DIM, "sel": curses.A_REVERSE}
         for i, (k, c) in enumerate(pal.items(), start=1):
             curses.init_pair(i, c, -1)
             attr[k] = curses.color_pair(i) | (curses.A_BOLD if k in ("title", "head") else 0)
@@ -486,20 +626,15 @@ class Dashboard:
         curses.init_pair(n, curses.COLOR_BLACK, curses.COLOR_CYAN)
         attr["bar"] = curses.color_pair(n) | curses.A_BOLD
         attr["dim_b"] = curses.A_REVERSE
+        keymap = {curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN", curses.KEY_LEFT: "LEFT",
+                  curses.KEY_RIGHT: "RIGHT", curses.KEY_ENTER: "ENTER", curses.KEY_BACKSPACE: "BACK",
+                  curses.KEY_BTAB: "BTAB", curses.KEY_PPAGE: "PGUP", curses.KEY_NPAGE: "PGDN",
+                  curses.KEY_HOME: "HOME", curses.KEY_END: "END", curses.KEY_DC: "BACK"}
         threading.Thread(target=self.poll, daemon=True).start()
-        scroll = 0
         while True:
             h, w = stdscr.getmaxyx()
             stdscr.erase()
-            flash = self.flash if time.monotonic() < self.flash_until else ""
-            if self.view == "main":
-                rows = render(self.snapshot, w - 1, recent_events(12), flash,
-                              self.engine.heal, self.engine.busy)
-                scroll = max(0, min(scroll, len(rows) - (h - 1)))
-                rows = rows[:1] + rows[1 + scroll:]          # header stays, the rest scrolls
-            else:
-                rows = self.log_rows(w - 1, h)
-            for y, row in enumerate(rows[: h - 1]):
+            for y, row in enumerate(self.screen(w - 1, h)):
                 x = 0
                 for text, sty in row:
                     if x >= w - 1:
@@ -510,22 +645,13 @@ class Dashboard:
                         pass
                     x += len(text)
             stdscr.refresh()
-            k = stdscr.getch()
-            if k in (ord("q"), 27):
-                if self.view == "logs" and k == 27:
-                    self.view = "main"
-                    continue
+            try:
+                raw = stdscr.get_wch()
+            except curses.error:
+                continue                              # timeout: redraw
+            k = norm_key(raw, keymap)
+            if k and not self.key(k):
                 break
-            if k == ord("l"):
-                self.view = "logs" if self.view == "main" else "main"
-            elif k == 9 and self.view == "logs":          # Tab cycles log sources
-                self.log_tab = (self.log_tab + 1) % 3
-            elif k in (curses.KEY_DOWN, ord("j")):          # small screens: scroll the panels
-                scroll += 1
-            elif k in (curses.KEY_UP, ord("k")):
-                scroll = max(0, scroll - 1)
-            elif 0 < k < 256:
-                self.act(chr(k))
         self._stop.set()
 
     def log_rows(self, width: int, height: int):
@@ -538,8 +664,8 @@ class Dashboard:
                  else tail_lines(src, max_bytes=65_536, max_lines=height))
         head = [("  LOGS  ", "title")] + [(f" {n} ", "accent_b" if i == self.log_tab else "dim")
                                           for i, n in enumerate(names)]
-        rows = [head + [("    Tab: switch · l/Esc: back · q: quit", "dim")], []]
-        for ln in lines[-(height - 3):]:
+        rows = [[], head, []]
+        for ln in lines[-(height - 8):]:
             low = ln.lower()
             sty = ("bad" if any(x in low for x in ("error", "critical", "fatal", "failed"))
                    else "warn" if any(x in low for x in ("warn", "notice")) else "")
@@ -549,6 +675,8 @@ class Dashboard:
 
 def run(heal: bool = False, interval: float = 2.5) -> int:
     import curses
+    import os
+    os.environ.setdefault("ESCDELAY", "40")         # Esc reacts at once (default waits 1 s)
     d = Dashboard(heal=heal, interval=interval)
     curses.wrapper(d.run)
     return 0
