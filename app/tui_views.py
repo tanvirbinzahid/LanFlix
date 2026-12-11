@@ -169,6 +169,10 @@ class Confirm:
         return box(self.title, body, w, style="warn")
 
 
+def _short(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: max(1, n - 1)] + "…"
+
+
 def _wrap(text: str, width: int) -> list[str]:
     import textwrap
     out: list[str] = []
@@ -254,6 +258,7 @@ class SourcesView(View):
         self.tree = Loader(self._load)
         self.tests: dict[str, dict] = {}
         self.pending = False              # membership changed, remount not done yet
+        self.test_all = False             # T pressed before the list had loaded
 
     @staticmethod
     def _load():
@@ -266,6 +271,13 @@ class SourcesView(View):
     def items(self) -> list[dict]:
         d = self.tree.data or {}
         return list(d.get("rows", [])) + list(d.get("others", []))
+
+    def _test_all(self) -> int:
+        from . import remotes
+        leaves = [i["name"] for i in self.items() if i["type"] not in remotes.GROUP_TYPES + ("missing",)]
+        self._test(leaves)
+        self.test_all = False
+        return len(leaves)
 
     def _test(self, names: list[str]):
         from . import remotes
@@ -290,9 +302,11 @@ class SourcesView(View):
         if k == "r":
             self.tree.refresh()
         elif k == "T":
-            leaves = [i["name"] for i in its if i["type"] not in remotes.GROUP_TYPES]
-            self._test(leaves)
-            ui.say(f"testing {len(leaves)} sources…")
+            if self.tree.data is None:
+                self.test_all = True          # run as soon as the list arrives
+                ui.say("testing all sources once the list has loaded…")
+            else:
+                ui.say(f"testing {self._test_all()} sources…")
         elif k == "R":
             _remount(ui)
         elif k == "a":
@@ -413,6 +427,8 @@ class SourcesView(View):
         st = _status(self.tree, "sources")
         if st:
             return [st], None
+        if self.test_all:
+            self._test_all()
         rows.append([("  mount ", "dim"), (f"{d.get('root')}: ", "accent"), (f"({d.get('type')})", "dim"),
                      ("  →  " + _snap_target(ui), "dim")])
         if self.pending:
@@ -618,10 +634,10 @@ class BrowseView(View):
         nw = max(10, width - 16)
         for i, it in enumerate(its):
             if it["dir"]:
-                row: Row = [("  ▸ ", "accent"), (it["name"][:nw], "")]
+                row: Row = [("  ▸ ", "accent"), (_short(it["name"], width - 6), "")]
             else:
                 size = _mb(it["size"]) if it["size"] is not None else ""
-                row = [("    ", ""), (f"{it['name'][:nw - 1]:<{nw - 1}}", ""), (f" {size:>9}", "dim")]
+                row = [("    ", ""), (f"{_short(it['name'], nw - 1):<{nw - 1}}", ""), (f" {size:>9}", "dim")]
             if i == self.cur:
                 focus = len(rows)
             rows.append(_sel(row, i == self.cur))

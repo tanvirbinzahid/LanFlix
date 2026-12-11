@@ -262,3 +262,23 @@ def test_links_form_rejects_a_system_folder(monkeypatch, tmp_path):
     f.i = 2
     f.key("ENTER")
     assert f.err and not ui.acts
+
+
+def test_test_all_pressed_while_loading_runs_later(phone, monkeypatch):
+    ran = []
+    monkeypatch.setattr(remotes, "check_server", lambda n: (ran.append(n), {"ok": True, "ms": 5, "msg": ""})[1])
+    ui = FakeUI()
+    v = tui_views.SourcesView()
+    v.key(ui, "T")                       # list not loaded yet
+    assert v.test_all and not ran
+    v.tree.refresh()
+    v.tree.wait()
+    v.rows(ui, 54, 30)                   # first draw after loading starts the tests
+    import time
+    for _ in range(50):
+        if len(ran) == 7:
+            break
+        time.sleep(0.02)
+    assert sorted(ran) == sorted(["DhakaFlix", "DhakaFlix12", "BDFlix", "BDFlix4", "DhakaFlix7",
+                                  "DhakaFlix10", "DhakaFlix9"])
+    assert not v.test_all
