@@ -290,3 +290,11 @@ def test_failure_reasons_from_real_phone_errors():
              'Get "http://103.203.93.4/": net/http: timeout awaiting response headers') == "server not answering"
     assert f('failed to readDir: Get "http://172.16.50.9/DHAKA-FLIX-9/": dial tcp 172.16.50.9:80: i/o timeout') \
         == "unreachable"
+
+
+def test_server_add_hint_points_into_the_union(phone, monkeypatch):
+    from app import cli_manage, links
+    monkeypatch.setattr(links, "active_remote", lambda: "DhakaFlixAll:")
+    assert cli_manage._next_step("CTGFun", "CTGFun:").startswith("lanflix server include CTGFun")
+    monkeypatch.setattr(links, "active_remote", lambda: "DhakaFlix7:")
+    assert cli_manage._next_step("CTGFun", "CTGFun:").startswith("lanflix link add CTGFun")

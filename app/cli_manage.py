@@ -54,8 +54,21 @@ def server_add(a) -> int:
     r = remotes.add_server(spec)
     rc = result(r)
     if rc == 0:
-        print(c(f"\n  Next: lanflix link add {a.name} {r['remote']} ~/media-mount/{a.name}", "dim"))
+        print(c("\n  Next: " + _next_step(a.name, r["remote"]), "dim"))
     return rc
+
+
+def _next_step(name: str, remote: str) -> str:
+    """After `server add`: a mount that merges servers (union/combine) wants
+    the new one INSIDE it; a single-server mount wants a link of its own."""
+    root = links.active_remote().split(":", 1)[0]
+    try:
+        kind = remotes.source_tree(root).get("type")
+    except Exception:
+        kind = ""
+    if kind in remotes.GROUP_TYPES:
+        return f"lanflix server include {name}   (adds it to the mounted {root}:, then remount)"
+    return f"lanflix link add {name} {remote} ~/media-mount/{name}"
 
 
 def server_edit(a) -> int:
