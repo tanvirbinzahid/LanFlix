@@ -59,7 +59,8 @@ class Fonts:
 
 
 # box drawing as shapes: font glyphs leave gaps between rows
-BOXES = set("─│╭╮╰╯█")
+BARS = "▁▂▃▄▅▆▇"
+BOXES = set("─│╭╮╰╯█") | set(BARS)
 
 
 def draw_box(d, c, x, y, w, h, fg):
@@ -67,6 +68,9 @@ def draw_box(d, c, x, y, w, h, fg):
     t = 1
     if c == "█":
         d.rectangle([x, y + 2, x + w, y + h - 2], fill=fg)
+    elif c in BARS:                                    # sparkline: height in eighths
+        top = y + h - 2 - (h - 4) * (BARS.index(c) + 1) // 8
+        d.rectangle([x + 1, top, x + w - 1, y + h - 2], fill=fg)
     elif c == "─":
         d.line([x, cy, x + w, cy], fill=fg, width=t)
     elif c == "│":

@@ -64,30 +64,51 @@ git clone https://github.com/tanvirbinzahid/LanFlix.git && cd LanFlix
 sudo ./install-linux.sh                 # rclone + fuse3 + Plex (verified download) + `lanflix`
 lanflix setup                           # wizard: server (HTTP/FTP) → mount folder → Plex
 lanflix service install --enable        # mount + auto-heal + Plex watchdog, survives reboots
-lanflix dashboard                       # live dashboard with 6 screens (keys 1-6 or Tab):
-                                        #  1 Overview  mount, Plex, now playing, system, events
-                                        #  2 Sources   the servers inside the mount: test, add, edit,
-                                        #              delete, take in/out of the mount, remount
-                                        #  3 Browse    walk the mount's folders (or one server);
-                                        #              n / A turn a folder into a Plex library
-                                        #  4 Plex      libraries: scan, add, rename, change folders, delete
-                                        #  5 Links     which remote mounts where: add, edit, activate, delete
-                                        #  6 Logs      rclone / Plex / LANflix events
-                                        # fits a phone held upright; every change asks first
+lanflix dashboard                       # live dashboard (below); heals by itself when no watcher runs
 ```
 
-```
-  ● SYSTEM READY
-    Remote library is mounted and responding.
+### Terminal dashboard
 
-  ● REMOTE  ──▶  ● RCLONE  ──▶  ● MOUNT  ──▶  ● PLEX  ──▶  ● STREAM
+Seven screens - number keys `1`-`7`, `Tab`, or `←`/`→`; on a phone just **tap** a tab or a row
+(tap a selected row again to open it). `:` (or `Enter` on Overview) opens the **actions menu**,
+`?` shows every key for the screen you are on. Every change asks first.
 
-  CPU     █░░░░░░░░░░░  11%      RAM █░░░░░░░░░░░  12%
-  PLEX LIBRARIES                                    RECENT EVENTS
-  Movies                       42  ✓
-  TV                           42  ⚠ 1 missing
-  [m]ount [u]nmount [r]emount  [p]lex start [P]lex restart  [s]can all  [l]ogs  [q]uit
-```
+![Overview](docs/screenshots/dashboard-overview.png)
+
+| Screen | What you can do |
+|---|---|
+| **1 Overview** | mount, Plex, now playing (buffered ahead), system pressure, disk errors, events |
+| **2 Services** | everything LANflix runs - watcher, rclone mount, Plex, read-ahead (+ the phone's guard, Wi-Fi watch and SSH on Android) - with uptime and pid; **restart / start / stop** any part, open its log |
+| **3 Sources** | the servers inside the mount: test (one or all, with the reason a server fails), add, edit, delete, take in/out of the mount, remount |
+| **4 Browse** | walk the mount (or one server); turn a folder into a Plex library (`n`) or add it to one (`A`) |
+| **5 Plex** | libraries: scan, add, rename, add/remove folders, delete |
+| **6 Links** | which remote is mounted where: add, edit, activate, delete |
+| **7 Logs** | rclone · Plex · LANflix events · watcher |
+
+| Actions menu (`:`) | Services |
+|---|---|
+| ![Actions menu](docs/screenshots/dashboard-menu.png) | ![Services](docs/screenshots/dashboard-services.png) |
+| **Sources** (each server tested) | **Browse** |
+| ![Sources](docs/screenshots/dashboard-sources.png) | ![Browse](docs/screenshots/dashboard-browse.png) |
+
+<details><summary>On a phone held upright (54 columns) and the Plex screen</summary>
+
+![Phone width](docs/screenshots/dashboard-overview-phone.png) ![Plex](docs/screenshots/dashboard-plex.png)
+</details>
+
+**Auto-heal and auto-restart** - nobody has to be at the keyboard:
+
+- **Mount**: a dead mount is remounted; a jammed one (rclone stopped answering) is released and
+  remounted. After 3 quick tries it keeps trying **every 30 min** instead of giving up, so it
+  follows a source server that comes back hours later. A mount you stop on purpose stays down.
+- **Plex**: restarted when its API goes silent, started again when it crashes (with backoff),
+  never restarted for being merely busy.
+- **Watcher** (`lanflix watch`): an error in one check is logged and skipped; it is restarted by
+  its keep-alive if it **exits or hangs** (no heartbeat for 5 min - `lanflix-svc`, or systemd's
+  watchdog). On Android the root guard brings the keep-alive back too.
+- **Dashboard**: heals by itself whenever no watcher is running (header: `AUTO-HEAL`) and hands
+  over when one starts (`watcher heals`); `--heal` / `--no-heal` force it. A drawing error is
+  logged to `dashboard-errors.log` and the screen carries on.
 
 | | |
 |---|---|
