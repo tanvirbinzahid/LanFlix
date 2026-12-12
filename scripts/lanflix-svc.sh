@@ -1,5 +1,5 @@
 #!/bin/bash
-# lanflix-svc start|stop|restart|status|logs [n]
+# lanflix-svc start|stop|restart|status|logs [n]   (restart = the watcher only)
 # Service manager for systems WITHOUT systemd (Android chroot, containers).
 # Runs `lanflix watch --mount` in the background: keeps the media mount up,
 # auto-heals it, starts/watches Plex and guards the Plex trash setting.
@@ -77,6 +77,9 @@ loop() {
 case "${1:-status}" in
 _loop) shift; loop "$@" ;;
 start)
+  # starting the service means "I want it running": forget an earlier stop
+  # (restart keeps them - a mount stopped on purpose stays down)
+  [ -n "${LANFLIX_KEEP_STOPS:-}" ] || rm -f "$D/mount.user-stopped" "$D/plex.user-stopped"
   if running; then echo "already running (pid $WPID)"; exit 0; fi
   cd "$HOME" || exit 1
   PLEXARG=""; [ -x "${LANFLIX_PMS_HOME:-/usr/lib/plexmediaserver}/Plex Media Server" ] && PLEXARG=--plex
@@ -87,7 +90,10 @@ start)
   if running; then echo "started (pid $WPID)  log: $LOG"
   else echo "FAILED to start — last log lines:"; tail -n 15 "$LOG"; rm -f "$PIDF"; exit 1; fi
   ;;
-stop)
+stop|stop-watcher)
+  # stop-watcher (used by restart) replaces only the watcher; stop also
+  # stops Plex and the mount - and marks them "stopped on purpose" so no
+  # healer brings them back until `start`.
   if running; then
     p=$WPID; kill "$p" 2>/dev/null          # the keep-alive loop stops its watcher too
     i=0
@@ -100,10 +106,12 @@ stop)
   # a watcher left over from an older version / a killed loop
   for q in $(pgrep -f 'lanflix watch' 2>/dev/null); do kill "$q" 2>/dev/null; done
   rm -f "$PIDF"
-  lanflix plex stop          # graceful: Plex closes its database first
-  lanflix unmount
+  if [ "$1" = stop ]; then
+    lanflix plex stop          # graceful: Plex closes its database first
+    lanflix unmount
+  fi
   ;;
-restart) "$0" stop >/dev/null 2>&1; sleep 1; exec "$0" start ;;
+restart) "$0" stop-watcher >/dev/null 2>&1; sleep 1; LANFLIX_KEEP_STOPS=1 exec "$0" start ;;
 status)
   if running; then echo "watcher running (pid $WPID)"; else echo "watcher stopped"; fi
   a=$(hb_age); [ -n "$a" ] && echo "last heartbeat ${a}s ago (restarted if over ${HANG}s)"

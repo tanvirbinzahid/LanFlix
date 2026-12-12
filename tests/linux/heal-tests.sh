@@ -34,7 +34,19 @@ waitfor 'P=$(pgrep -f "lanflix watch" | head -1); [ -n "$P" ] && [ "$P" != "$W" 
 kill -0 "$W" 2>/dev/null && no "hung watcher left behind" || ok "the hung watcher was killed"
 waitfor '[ "$(hb_age)" -lt 10 ]' 30 && ok "the new watcher beats" || no "new watcher heartbeat"
 lanflix-svc status >/tmp/out; has "svc status shows the heartbeat" "last heartbeat"; has "svc status counts hangs" "of which hung: 1"
+# restart replaces only the watcher: mount and Plex stay up, nothing marked stopped
+P0=$(pgrep -f "lanflix watch" | head -1)
+chk "lanflix-svc restart" lanflix-svc restart
+P1=$(pgrep -f "lanflix watch" | head -1)
+[ -n "$P1" ] && [ "$P1" != "$P0" ] && ok "restart: a new watcher runs" || no "restart: new watcher ($P0 -> $P1)"
+mounted && ok "restart: the mount stayed up" || no "restart: the mount stayed up"
+[ ! -e "$LANFLIX_HOME/mount.user-stopped" ] && [ ! -e "$LANFLIX_HOME/plex.user-stopped" ] && ok "restart: nothing marked as stopped on purpose" || no "restart left stop markers"
 chk "lanflix-svc stop" lanflix-svc stop
+[ -e "$LANFLIX_HOME/mount.user-stopped" ] && ok "stop: mount marked stopped on purpose" || no "stop: mount marker"
+lanflix-svc start >/dev/null; sleep 2
+[ ! -e "$LANFLIX_HOME/mount.user-stopped" ] && ok "start: clears the stop" || no "start: clears the stop"
+waitfor 'mounted' 60 && ok "start: watcher mounts again" || no "start: watcher mounts again"
+chk "lanflix-svc stop (again)" lanflix-svc stop
 unset LANFLIX_HANG_S
 $L mount --timeout 40 >/dev/null 2>&1      # later tests expect the mount
 # no watcher now: the dashboard heals by itself
