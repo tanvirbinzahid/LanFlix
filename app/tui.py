@@ -23,6 +23,7 @@ KEYS = ("[m]ount [u]nmount [r]emount · [p]lex [P] restart · [s]can · [t]rash 
         "[a]uto-heal · [l]ogs · [q]uit")
 KEYS_SHORT = "m/u/r mount  p/P plex  s scan  l logs  q quit"
 NAV = "1-7 / Tab: screens · : actions · ? help · q quit"
+OVERVIEW_KEYS = "Enter actions · m/u/r mount · p/P plex · s scan · a auto-heal · l logs"
 STATE_STYLE = {"ok": "ok", "slow": "warn", "degraded": "warn", "reconnecting": "accent",
                "disconnected": "bad", "jammed": "bad", "unknown": "dim"}
 TWO_COL = 100            # columns needed for the side-by-side layout
@@ -746,7 +747,7 @@ class Dashboard:
         if self.tab == "overview":
             body = render(self.snapshot, W, recent_events(12), "", self.engine.heal, self.engine.busy,
                           chrome=False)
-            help_ = (KEYS if W >= len(KEYS) + 2 else KEYS_SHORT) + " · Enter actions"
+            help_ = OVERVIEW_KEYS
         elif self.tab == "logs":
             body = self.log_rows(W, h)[1:]
             help_ = "←→ log source · l / Esc back"

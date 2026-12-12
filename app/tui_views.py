@@ -227,7 +227,7 @@ class Menu:
             row: Row = [(f"{num} ", "accent"), ("▸ " if on else "  ", "accent"),
                         (f"{label[:lw]:<{lw}}", "sel" if on else "")]
             if room >= 12:
-                row.append((" " + hint[:room], "dim"))
+                row.append((" " + _short(hint, room), "dim"))
             body.append(row)
         if self.note:
             body += [[(ln, "dim")] for ln in _wrap(self.note, w - 4)]
