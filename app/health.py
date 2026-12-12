@@ -154,7 +154,7 @@ class HealthModel:
                 count, latency = timed_dir_entries(mount, timeout=3.0)
             finally:
                 RcloneManager._probe_lock.release()
-        stopped = RcloneManager._stop_intent.is_set()
+        stopped = RcloneManager.stopped_by_user()
         remote_errors = self._recent_remote_errors()
         state = classify(running, stopped, reparse, count, latency,
                          reconnecting=self.reconnecting,

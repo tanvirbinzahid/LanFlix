@@ -56,6 +56,8 @@ except ValueError:
 HEAL_COOLDOWN_S = 120.0
 HEAL_MAX_ATTEMPTS = 3
 HEAL_STABLE_RESET_S = 600.0
+HEAL_SLOW_RETRY_S = (1800.0) * _S        # after 3 failed heals: keep trying, this often
+PLEX_WD_SLOW_S = (1800.0) * _S           # same for the Plex watchdog
 PLEX_WD_INTERVAL_S = (30.0) * _S
 PLEX_WD_COOLDOWN_S = (300.0) * _S
 PLEX_WD_MAX_ATTEMPTS = 3
@@ -220,21 +222,15 @@ class Engine:
         self._heal_stable_since = None
         if state != "jammed":
             self._jam_since = None
-        if state == "jammed" and not RcloneManager._stop_intent.is_set():
+        if state == "jammed" and not RcloneManager.stopped_by_user():
             self._heal_jam(st, now)
             return
-        if state != "disconnected" or RcloneManager._stop_intent.is_set():
+        if state != "disconnected" or RcloneManager.stopped_by_user():
             return                         # slow/degraded/unknown: show, never restart
-        if self._heal_attempts >= HEAL_MAX_ATTEMPTS:
-            if not self._heal_exhausted:
-                self._heal_exhausted = True
-                self.event("Auto-heal: failed 3 times - manual action needed")
+        label = self._heal_turn(now, "Auto-heal: remounting failed 3 times")
+        if not label:
             return
-        if now - self._heal_last < HEAL_COOLDOWN_S:
-            return
-        self._heal_attempts += 1
-        self._heal_last = now
-        self.event(f"Auto-heal: remounting (attempt {self._heal_attempts}/{HEAL_MAX_ATTEMPTS})")
+        self.event(f"Auto-heal: remounting ({label})")
         self.health.reconnecting = True       # verdict shows RECONNECTING meanwhile
         self.health.invalidate()
 
@@ -242,6 +238,30 @@ class Engine:
             self.health.reconnecting = False
             self.health.invalidate()
         self.run_action("remount_auto", lambda: RcloneManager.start(timeout=120), done)
+
+    def _heal_turn(self, now: float, gave_up: str) -> str:
+        """May a heal run now? '' = not yet, else a label for the event.
+        3 quick tries (2 min apart); after that it never gives up for good -
+        a source server that is down for hours comes back by itself, and the
+        mount must follow without anyone at the keyboard: one try every
+        HEAL_SLOW_RETRY_S. A stable mount resets the budget (_auto_heal)."""
+        if self._heal_attempts >= HEAL_MAX_ATTEMPTS:
+            if not self._heal_exhausted:
+                self._heal_exhausted = True
+                self.event(f"{gave_up} - trying again every {int(HEAL_SLOW_RETRY_S / 60)} min "
+                           "(lanflix health / the rclone log show why)")
+                self._heal_last = now                  # first slow retry after a full interval
+                return ""
+            if now - self._heal_last < HEAL_SLOW_RETRY_S:
+                return ""
+            self._heal_attempts += 1
+            self._heal_last = now
+            return f"retry every {int(HEAL_SLOW_RETRY_S / 60)} min, try {self._heal_attempts}"
+        if now - self._heal_last < HEAL_COOLDOWN_S:
+            return ""
+        self._heal_attempts += 1
+        self._heal_last = now
+        return f"attempt {self._heal_attempts}/{HEAL_MAX_ATTEMPTS}"
 
     def _heal_jam(self, st: dict, now: float) -> None:
         """rclone stopped answering reads: every film hangs, and nothing clears
@@ -253,20 +273,13 @@ class Engine:
         self._jam_since = self._jam_since or now
         if now - self._jam_since < JAM_HEAL_S:
             return
-        if self._heal_attempts >= HEAL_MAX_ATTEMPTS:
-            if not self._heal_exhausted:
-                self._heal_exhausted = True
-                self.event("Mount stuck and 3 resets didn't fix it - manual action needed "
-                           "(lanflix health / the rclone log)")
+        label = self._heal_turn(now, "Mount stuck and 3 resets didn't fix it")
+        if not label:
             return
-        if now - self._heal_last < HEAL_COOLDOWN_S:
-            return
-        self._heal_attempts += 1
-        self._heal_last = now
-        waiting = st["health"].get("fuse_waiting")
+        waiting = st["health"].get("fuse_waiting") or 0
         self.event(f"Mount stuck: rclone has not answered {waiting:,} file requests for "
                    f"{int((now - self._jam_since) / 60) or 1} min - films can't start. Resetting the "
-                   f"mount (attempt {self._heal_attempts}/{HEAL_MAX_ATTEMPTS})")
+                   f"mount ({label})")
         self._jam_since = None
         self.health.reconnecting = True
         self.health.invalidate()
@@ -315,13 +328,15 @@ class Engine:
             return
         w["down_since"] = w["down_since"] or now
         w["misses"] += 1
-        if (w["misses"] < 3 or self._busy or w["attempts"] >= PLEX_WD_MAX_ATTEMPTS
-                or now - w["last"] < PLEX_WD_COOLDOWN_S or not RcloneManager.mount_healthy()):
+        slow = w["attempts"] >= PLEX_WD_MAX_ATTEMPTS
+        if (w["misses"] < 3 or self._busy or not RcloneManager.mount_healthy()
+                or now - w["last"] < (PLEX_WD_SLOW_S if slow else PLEX_WD_COOLDOWN_S)):
             return
         w["attempts"] += 1
         w["last"] = now
-        self.event(f"Plex watchdog: API silent {int(now - w['down_since'])}s - restarting "
-                   f"(attempt {w['attempts']}/{PLEX_WD_MAX_ATTEMPTS})")
+        label = (f"retry every {int(PLEX_WD_SLOW_S / 60)} min" if slow
+                 else f"attempt {w['attempts']}/{PLEX_WD_MAX_ATTEMPTS}")
+        self.event(f"Plex watchdog: API silent {int(now - w['down_since'])}s - restarting ({label})")
         self.run_action("plex_watchdog", PlexManager.restart)
         w.update(misses=0, down_since=0.0)
 

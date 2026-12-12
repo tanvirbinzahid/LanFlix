@@ -757,8 +757,10 @@ def watch(a) -> int:
     from .engine import Engine
     from .rclone import RcloneManager
     eng = Engine(heal=True, on_event=print, manage_plex=bool(getattr(a, "plex", False)), light=True)
+    from . import services
+    services.beat()
     eng.event(f"watch started (pid {os.getpid()})")
-    if a.mount and not RcloneManager.mount_healthy():
+    if a.mount and not RcloneManager.mount_healthy() and not RcloneManager.stopped_by_user():
         if a.allow_other:
             os.environ["LANFLIX_ALLOW_OTHER"] = "1"
         r = RcloneManager.start(timeout=120)
@@ -768,6 +770,7 @@ def watch(a) -> int:
         # so the library never sees empty folders.
         from .plexm import PlexManager
         for _ in range(60):
+            services.beat()                     # a slow start is not a hang
             if RcloneManager.mount_healthy():
                 break
             time.sleep(2)
@@ -780,13 +783,45 @@ def watch(a) -> int:
     Prefetcher(event=eng.event).start()
     interval = float(config.load().get("poll_interval", 2.5))
     try:
-        while True:
-            st = eng.status()
-            eng.tick(st)
-            time.sleep(max(2.0, interval))
+        return watch_loop(eng, max(2.0, interval))
     except KeyboardInterrupt:
         eng.event("watch stopped")
         return 0
+
+
+WATCH_MAX_ERRORS = 30
+
+
+def watch_loop(eng, interval: float, sleep=time.sleep, steps: int | None = None) -> int:
+    """The watcher's loop. An error in one step (a probe tripping over a
+    half-written file, Plex answering garbage …) is reported and the loop
+    carries on - it must never take healing down with it. Only a long run
+    of errors in a row ends the process (exit 1), so its keep-alive
+    (lanflix-svc / systemd) starts a fresh one. Every step beats the
+    heartbeat; a watcher that stops beating is restarted from outside."""
+    from . import services
+    errors = 0
+    n = 0
+    while steps is None or n < steps:
+        n += 1
+        try:
+            st = eng.status()
+            eng.tick(st)
+            errors = 0
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            errors += 1
+            if errors == 1 or errors % 10 == 0:
+                eng.event(f"watcher error ({errors} in a row): {type(e).__name__}: {e} - carrying on")
+            if errors >= WATCH_MAX_ERRORS:
+                eng.event(f"watcher: {errors} errors in a row - restarting itself")
+                return 1
+            sleep(min(60.0, 2.0 * errors))
+            continue
+        services.beat()
+        sleep(interval)
+    return 0
 
 
 UNIT_NAME = "lanflix.service"
@@ -814,6 +849,9 @@ ExecStart={sys.executable} {launcher} watch --mount{flag}
 ExecStopPost={sys.executable} {launcher} unmount
 Restart=on-failure
 RestartSec=15
+# restarted when it hangs: the watcher pings this every loop (services.beat)
+WatchdogSec=300
+NotifyAccess=main
 
 [Install]
 WantedBy=default.target

@@ -278,7 +278,7 @@ def cmd_dashboard(a) -> int:
     except ImportError:
         print("The live dashboard needs curses (Linux/macOS). Use: lanflix dashboard --once")
         return 1
-    return tui.run(heal=a.heal, interval=a.interval)
+    return tui.run(heal=a.heal, interval=a.interval)   # None = heal while no watcher runs
 
 
 # ── parser ──────────────────────────────────────────────────────────────
@@ -294,7 +294,11 @@ def build_parser() -> argparse.ArgumentParser:
         return sp
 
     d = cmd("dashboard", cmd_dashboard, "live terminal dashboard")
-    d.add_argument("--heal", action="store_true", help="also auto-heal (skip if `lanflix watch` runs)")
+    hg = d.add_mutually_exclusive_group()
+    hg.add_argument("--heal", dest="heal", action="store_const", const=True, default=None,
+                    help="always auto-heal (default: heal only while no `lanflix watch` runs)")
+    hg.add_argument("--no-heal", dest="heal", action="store_const", const=False,
+                    help="only watch, never heal")
     d.add_argument("--interval", type=float, default=2.5)
     d.add_argument("--once", action="store_true", help="print one snapshot and exit")
     cmd("status", cmd_status, "overview: pipeline, mount, Plex, system").add_argument("--json", action="store_true")

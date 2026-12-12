@@ -75,6 +75,7 @@ REMOTE = "DhakaFlixAll:"
 MOUNT = ROOT.parent / "media-mount"   # Plex's expected path (sibling of the app dir)
 RCLONE_LOG = DATA_DIR / "rclone-mount.log"        # == ROOT on Windows
 CACHE_DIR = DATA_DIR / ".rclone-cache"
+MOUNT_STOP_MARKER = DATA_DIR / "mount.user-stopped"
 
 SELFTEST = bool(os.environ.get("PLEXCTRL_SELFTEST"))
 
@@ -256,6 +257,13 @@ class RcloneManager:
     # Set when the user explicitly stops the mount; blocks the startup heal
     # and start()'s retry loop from resurrecting it behind their back.
     _stop_intent = threading.Event()
+
+    @staticmethod
+    def stopped_by_user() -> bool:
+        """The mount was stopped on purpose - by THIS process (the event) or
+        by another one: `lanflix unmount`, the dashboard (a marker file the
+        watcher sees too, so it doesn't mount straight back up)."""
+        return RcloneManager._stop_intent.is_set() or MOUNT_STOP_MARKER.exists()
     # At most one health probe in flight: count_dir_entries abandons its
     # thread on timeout, and without this cap a wedged mount leaks one
     # thread + directory handle per poll until remount.
@@ -435,6 +443,10 @@ class RcloneManager:
             return {"ok": True, "msg": "[selftest] start suppressed"}
         with RcloneManager._start_lock:
             RcloneManager._stop_intent.clear()   # explicit start overrides stop intent
+            try:
+                MOUNT_STOP_MARKER.unlink()
+            except OSError:
+                pass
             RcloneManager._cache.invalidate()
             replaced = RcloneManager._replace_jammed()
             if not replaced and RcloneManager.mount_healthy():
@@ -459,6 +471,11 @@ class RcloneManager:
         if SELFTEST:
             return
         RcloneManager._stop_intent.set()
+        try:
+            MOUNT_STOP_MARKER.parent.mkdir(parents=True, exist_ok=True)
+            MOUNT_STOP_MARKER.write_text(f"{time.time():.0f}\n")
+        except OSError:
+            pass
         pids = [p["pid"] for p in RcloneManager.mount_processes()]
         terminate_pids(pids)
         if os.name != "nt":                 # leave no dead FUSE mount behind
@@ -474,6 +491,11 @@ class RcloneManager:
             return {"ok": True, "msg": "[selftest] restart suppressed"}
         RcloneManager.stop()
         if RcloneManager.mount_processes():
+            RcloneManager._stop_intent.clear()     # a restart is not a stop: let healing retry
+            try:
+                MOUNT_STOP_MARKER.unlink()
+            except OSError:
+                pass
             return {"ok": False, "msg": "rclone did not stop — remount aborted"}
         return RcloneManager.start(timeout=timeout)
 

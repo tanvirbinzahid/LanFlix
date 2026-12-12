@@ -165,8 +165,94 @@ class Confirm:
     def rows(self, width: int) -> list[Row]:
         w = min(width, 76)
         body: list[Row] = [[(ln, "")] for ln in _wrap(self.msg, w - 4)]
-        body.append([("y / Enter = yes    n / Esc = no", "accent")])
+        self._yes_row = len(body) + 1                       # +1: the box's top border
+        body.append([(" YES (y / Enter) ", "ok_b"), ("   ", ""), (" NO (n / Esc) ", "bad_b")])
         return box(self.title, body, w, style="warn")
+
+    def click(self, row: int) -> str | None:
+        if row == getattr(self, "_yes_row", -1):
+            return self.key("y")
+        return None
+
+
+class Menu:
+    """A list of choices: ↑↓ + Enter, a number key, or a tap. items:
+    [(label, hint, fn)]; fn runs after the menu closed (it may open a confirm)."""
+
+    def __init__(self, title: str, items: list[tuple], note: str = ""):
+        self.title, self.items, self.note = title, items, note
+        self.cur = 0
+        self._row0 = 1
+
+    def key(self, k: str) -> str | None:
+        n = len(self.items)
+        if k in ("ESC", "q"):
+            return "cancel"
+        if k in ("UP", "k"):
+            self.cur = (self.cur - 1) % n
+        elif k in ("DOWN", "j", "TAB"):
+            self.cur = (self.cur + 1) % n
+        elif k == "HOME":
+            self.cur = 0
+        elif k == "END":
+            self.cur = n - 1
+        elif len(k) == 1 and k.isdigit() and 1 <= int(k) <= min(9, n):
+            self.cur = int(k) - 1
+            return self._run()
+        elif k in ("ENTER", " "):
+            return self._run()
+        return None
+
+    def _run(self) -> str:
+        fn = self.items[self.cur][2]
+        fn()
+        return "done"
+
+    def click(self, row: int) -> str | None:
+        i = row - self._row0
+        if 0 <= i < len(self.items):
+            self.cur = i
+            return self._run()
+        return None
+
+    def rows(self, width: int) -> list[Row]:
+        w = min(width, 76)
+        body: list[Row] = []
+        lw = min(28, max(len(it[0]) for it in self.items) + 1)
+        self._row0 = 1
+        for i, (label, hint, _fn) in enumerate(self.items):
+            on = i == self.cur
+            num = f"{i + 1}" if i < 9 else " "
+            room = w - 4 - lw - 5
+            row: Row = [(f"{num} ", "accent"), ("▸ " if on else "  ", "accent"),
+                        (f"{label[:lw]:<{lw}}", "sel" if on else "")]
+            if room >= 12:
+                row.append((" " + hint[:room], "dim"))
+            body.append(row)
+        if self.note:
+            body += [[(ln, "dim")] for ln in _wrap(self.note, w - 4)]
+        return box(self.title, body, w, style="title")
+
+
+class Info:
+    """Read-only text (help). Any key closes it."""
+
+    def __init__(self, title: str, lines: list[tuple[str, str]]):
+        self.title, self.lines = title, lines
+
+    def key(self, k: str) -> str | None:
+        return "done"
+
+    def click(self, row: int) -> str | None:
+        return "done"
+
+    def rows(self, width: int) -> list[Row]:
+        w = min(width, 90)
+        body: list[Row] = []
+        for text, sty in self.lines:
+            body += [[(ln, sty)] for ln in (_wrap(text, w - 4) if text else [""])]
+        body.append([("any key closes", "dim")])
+        return box(self.title, body, w, style="title")
 
 
 def _short(s: str, n: int) -> str:
@@ -177,7 +263,7 @@ def _wrap(text: str, width: int) -> list[str]:
     import textwrap
     out: list[str] = []
     for para in str(text).split("\n"):
-        out += textwrap.wrap(para, max(10, width)) or [""]
+        out += textwrap.wrap(para, max(10, width), break_on_hyphens=False) or [""]
     return out
 
 
@@ -190,6 +276,7 @@ class View:
 
     def __init__(self):
         self.cur = 0
+        self.rowmap: dict[int, int] = {}       # drawn row -> item (taps / clicks)
 
     def on_show(self, ui):
         pass
@@ -463,6 +550,7 @@ class SourcesView(View):
                         (f" {it['type']:<7}", "dim"), (f" {res:<16}", rs)]
             if url_w > 12:
                 row.append((" " + it.get("url", "")[:url_w], "dim"))
+            self.rowmap[len(rows)] = i
             if i == self.cur:
                 focus = len(rows)
             rows.append(_sel(row, i == self.cur))
@@ -640,6 +728,7 @@ class BrowseView(View):
             else:
                 size = _mb(it["size"]) if it["size"] is not None else ""
                 row = [("    ", ""), (f"{_short(it['name'], nw - 1):<{nw - 1}}", ""), (f" {size:>9}", "dim")]
+            self.rowmap[len(rows)] = i
             if i == self.cur:
                 focus = len(rows)
             rows.append(_sel(row, i == self.cur))
@@ -796,6 +885,7 @@ class PlexView(View):
             cnt = f"{int(cnt):,}" if str(cnt or "").isdigit() else "?"
             row: Row = [("  ", ""), (f"{lb['title'][:tw]:<{tw}}", ""), (f" {lb.get('type', ''):<7}", "dim"),
                         (f"{cnt:>9}", "accent")]
+            self.rowmap[len(rows)] = i
             if i == self.cur:
                 focus = len(rows)
             rows.append(_sel(row, i == self.cur))
@@ -933,9 +1023,117 @@ class LinksView(View):
                         ("● " if on else "○ ", "ok" if on else "dim"),
                         (f"{lk['name'][:14]:<14}", ""), (f" {lk['remote']}", "accent"),
                         (" → " + lk["target"], "dim")]
+            self.rowmap[len(rows)] = i
             if i == self.cur:
                 focus = len(rows)
             rows.append(_sel(_fit(row, width), i == self.cur))
         if not d.get("saved"):
             rows += [[], [("  (built-in default link - nothing saved yet; adding one saves the list)", "dim")]]
+        return rows, focus
+
+
+# ── Services: what runs, restart any part ─────────────────────────────────
+STATE_WORD = {"ok": ("running", "ok"), "warn": ("check", "warn"), "bad": ("PROBLEM", "bad"),
+              "off": ("stopped", "dim")}
+
+
+class ServicesView(View):
+    name, title = "services", "Services"
+    help = "↑↓ select · Enter/r restart · s start · x stop · l its log · R refresh"
+    help_short = "Enter restart s start x stop l log"
+    REFRESH_S = 4.0
+
+    def __init__(self):
+        super().__init__()
+        self.loader = Loader(self._load)
+
+    @staticmethod
+    def _load(snap):
+        from .services import list_services
+        return list_services(snap)
+
+    def on_show(self, ui):
+        self.loader.refresh(ui.snapshot)
+
+    def _do(self, ui, it, action):
+        from . import services
+        label = f"{action} {it['name']}"
+
+        def go():
+            ui.act(label, lambda: services.run(it["key"], action),
+                   lambda r: (ui.say(f"{label}: {r.get('msg', '')}"), self.loader.refresh(ui.snapshot)))
+
+        if action == "stop":
+            what = {"rclone": "Films stop playing and Plex sees empty folders until you start it again "
+                              "(the watcher will NOT remount it on its own).",
+                    "plex": "Nobody can watch until it is started again (the watcher will not restart it)."}
+            ui.confirm(f"Stop {it['name']}? {what.get(it['key'], '')}", go, title="STOP")
+        elif action == "restart" and it["key"] in ("plex", "rclone") and hasattr(ui, "careful"):
+            ui.careful(f"restarting {it['name']}", go, title="RESTART")
+        else:
+            go()
+
+    def key(self, ui, k: str) -> bool:
+        its = self.loader.data or []
+        if self.move(k, len(its)):
+            return True
+        if k == "R":
+            self.loader.refresh(ui.snapshot)
+            return True
+        if not its:
+            return False
+        it = its[self.cur]
+        acts = it.get("actions", ())
+        if k in ("ENTER", "r"):
+            if "restart" in acts:
+                self._do(ui, it, "restart")
+            elif "start" in acts:
+                self._do(ui, it, "start")
+            else:
+                ui.say(f"{it['name']}: nothing to restart from here")
+        elif k == "s":
+            self._do(ui, it, "start") if "start" in acts else ui.say(f"{it['name']} is already running")
+        elif k == "x":
+            self._do(ui, it, "stop") if "stop" in acts else ui.say(f"{it['name']} can't be stopped from here")
+        elif k == "l":
+            log = {"rclone": "rclone", "plex": "plex", "watcher": "watcher"}.get(it["key"], "events")
+            if hasattr(ui, "show_log"):
+                ui.show_log(log)
+        else:
+            return False
+        return True
+
+    def rows(self, ui, width: int, height: int) -> tuple[list[Row], int | None]:
+        from .services import fmt_age
+        if not self.loader.loading and time.monotonic() - self.loader.at > self.REFRESH_S:
+            self.loader.refresh(ui.snapshot)
+        st = _status(self.loader, "services")
+        if st and self.loader.data is None:
+            return [st], None
+        its = self.loader.data or []
+        heal = ui.mode_text() if hasattr(ui, "mode_text") else ""
+        rows: list[Row] = [[("  healing: ", "dim"), (heal, "accent"),
+                            ("  · failed heals retried every 30 min · hung watcher restarted", "dim")], []]
+        focus = None
+        nw = 18 if width >= 60 else 14
+        for i, it in enumerate(its):
+            word, sty = STATE_WORD.get(it["state"], ("?", "dim"))
+            up = f"up {fmt_age(it['up'])}" if it.get("up") is not None else ""
+            row: Row = [("  ", ""), ("● ", sty), (f"{it['name'][:nw]:<{nw}}", ""), (f" {word:<8}", sty)]
+            if width >= 54:
+                row.append((f" {up:<13}", "dim"))
+            if width >= 70 and it.get("pid"):
+                row.append((f" pid {it['pid']}", "dim"))
+            self.rowmap[len(rows)] = i
+            if i == self.cur:
+                focus = len(rows)
+            rows.append(_sel(row, i == self.cur))
+        if its:
+            it = its[min(self.cur, len(its) - 1)]
+            body: list[Row] = [[(ln, "")] for ln in _wrap(it.get("detail", ""), width - 4)]
+            acts = it.get("actions", ())
+            keys = [k for k, a in (("Enter restart", "restart"), ("s start", "start"), ("x stop", "stop")) if a in acts]
+            body.append([("  ".join(keys + ["l log"]) if keys else "status only · l log", "accent")])
+            rows.append([])
+            rows += box(it["name"], body, width)
         return rows, focus

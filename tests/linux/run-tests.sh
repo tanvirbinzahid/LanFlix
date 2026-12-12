@@ -44,7 +44,7 @@ $L status >/tmp/out; has "status: verdict" "SYSTEM READY"; has "status: pipeline
 $L status --json >/tmp/out; python3 -c "import json;d=json.load(open('/tmp/out'));assert d['mount']['healthy'] and d['rclone']['pids']" && ok "status --json healthy" || no "status --json"
 chk "health verdict ok" $L health
 COLUMNS=104 $L dashboard --once >/tmp/out; cp /tmp/out /tmp/dash-once.txt; has "dashboard --once renders verdict" "SYSTEM READY"; has "dashboard --once lists libraries" "Movies"
-(sleep 6; printf l; sleep 1.5; printf q) | script -qfec "$L dashboard" /tmp/dash.raw >/dev/null 2>&1; rc=$?
+(sleep 6; printf 7; sleep 1.5; printf q) | script -qfec "$L dashboard --no-heal" /tmp/dash.raw >/dev/null 2>&1; rc=$?
 [ $rc -eq 0 ] && ok "live dashboard starts and quits on q" || no "live dashboard exit code $rc"
 grep -aq "SYSTEM READY" /tmp/dash.raw && ok "live dashboard shows the verdict" || no "live dashboard shows the verdict"
 grep -aq "LOGS" /tmp/dash.raw && ok "live dashboard opens the logs view" || no "live dashboard opens the logs view"
@@ -66,7 +66,7 @@ $L watch >/tmp/watch.out 2>&1 & W=$!
 waitfor 'grep -q "Trash guard" $LANFLIX_HOME/events.log 2>/dev/null' 20 && ok "watch: trash guard turned autoEmptyTrash off" || no "watch: trash guard"
 grep -q "trash off" /tmp/plex-calls && ok "Plex received the trash-guard change" || no "Plex received the trash-guard change"
 pkill -9 -x rclone; sleep 1
-ls ~/media-mount/ftp >/dev/null 2>&1 && no "mount is dead after killing rclone" || ok "mount is dead after killing rclone"
+ls ~/media-mount/ftp >/dev/null 2>&1 && { no "mount is dead after killing rclone"; echo "        rclone now: $(pgrep -a rclone | cut -c1-150)"; grep " $HOME/media-mount" /proc/mounts | sed 's/^/        mounts: /'; tail -4 $LANFLIX_HOME/events.log | sed 's/^/        /'; } || ok "mount is dead after killing rclone"
 waitfor 'grep -q "Auto-heal: remounting" $LANFLIX_HOME/events.log' 30 && ok "watch noticed and started a remount" || no "watch noticed and started a remount"
 waitfor 'ls ~/media-mount/ftp 2>/dev/null | grep -q Movies' 60 && ok "auto-heal restored the mount" || { no "auto-heal restored the mount"; tail -5 $LANFLIX_HOME/events.log; }
 kill $W; wait $W 2>/dev/null
@@ -89,6 +89,7 @@ chk "logs rclone --level error" $L logs rclone --level error -n 5
 . /kit/prefetch-tests.sh
 . /kit/jam-tests.sh
 . /kit/manage-tests.sh
+. /kit/heal-tests.sh
 
 echo "== switching links + safety"
 chk "link use web remounts onto the HTTP server" $L link use web

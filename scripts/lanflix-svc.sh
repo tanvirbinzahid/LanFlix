@@ -10,6 +10,8 @@ export HOME=${HOME:-/root} LANG=C.UTF-8
 D=${LANFLIX_HOME:-$HOME/.config/lanflix}
 PIDF=$D/watch.pid
 LOG=$D/watch.log
+HB=$D/watch.heartbeat
+HANG=${LANFLIX_HANG_S:-300}
 mkdir -p "$D"
 
 WPID=""
@@ -24,8 +26,15 @@ running() {
   return 1
 }
 
-# Keep-alive: the watcher itself is restarted if it ever exits (crash, OOM
-# kill). Backoff 5 s .. 5 min; reset after it stayed up 10 min.
+hb_age() {   # seconds since the watcher last beat (empty: no heartbeat yet)
+  [ -f "$HB" ] || return 0
+  m=$(stat -c %Y "$HB" 2>/dev/null) || return 0
+  echo $(( $(date +%s) - m ))
+}
+
+# Keep-alive: the watcher is restarted if it exits (crash, OOM kill) or HANGS
+# (alive but no heartbeat for $HANG s - e.g. stuck on a dead disk or mount).
+# Backoff 5 s .. 5 min; reset after it stayed up 10 min.
 loop() {
   child=""
   trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
@@ -34,10 +43,31 @@ loop() {
     started=$(date +%s)
     lanflix watch --mount "$@" &
     child=$!
-    wait "$child"
-    rc=$?
+    hung=""
+    while kill -0 "$child" 2>/dev/null; do
+      sleep 10 & wait $!
+      kill -0 "$child" 2>/dev/null || break
+      [ $(( $(date +%s) - started )) -lt "$HANG" ] && continue
+      age=$(hb_age)
+      if [ -n "$age" ] && [ "$age" -ge "$HANG" ]; then
+        hung=$age
+        echo "$(date '+%Y-%m-%d %H:%M:%S')  watcher hung (no heartbeat for ${age}s) - killing it"
+        kill "$child" 2>/dev/null
+        i=0; while [ $i -lt 10 ] && kill -0 "$child" 2>/dev/null; do sleep 1; i=$((i+1)); done
+        kill -9 "$child" 2>/dev/null
+        break
+      fi
+    done
+    if [ -n "$hung" ] && kill -0 "$child" 2>/dev/null; then
+      # stuck inside the kernel: SIGKILL is pending and ends it the moment it
+      # wakes, so a new watcher is safe - don't block on wait for it
+      rc=137
+    else
+      wait "$child"; rc=$?
+    fi
     child=""
     [ $(( $(date +%s) - started )) -ge 600 ] && delay=5
+    [ -n "$hung" ] && delay=5
     echo "$(date '+%Y-%m-%d %H:%M:%S')  watcher exited (rc=$rc) - restarting in ${delay}s"
     sleep "$delay" & wait $!
     delay=$(( delay * 2 )); [ $delay -gt 300 ] && delay=300
@@ -76,7 +106,9 @@ stop)
 restart) "$0" stop >/dev/null 2>&1; sleep 1; exec "$0" start ;;
 status)
   if running; then echo "watcher running (pid $WPID)"; else echo "watcher stopped"; fi
+  a=$(hb_age); [ -n "$a" ] && echo "last heartbeat ${a}s ago (restarted if over ${HANG}s)"
   n=$(grep -c "watcher exited" "$LOG" 2>/dev/null); [ "${n:-0}" -gt 0 ] && echo "watcher restarts so far: $n (lanflix-svc logs)"
+  h=$(grep -c "watcher hung" "$LOG" 2>/dev/null); [ "${h:-0}" -gt 0 ] && echo "of which hung: $h"
   lanflix status >/dev/null 2>&1 && echo "mount healthy" || echo "mount NOT healthy"
   ;;
 logs) tail -n "${2:-40}" "$LOG" 2>/dev/null || echo "no log yet at $LOG" ;;

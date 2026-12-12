@@ -23,7 +23,7 @@ rclone listremotes | grep -q "^Web2:" && no "Web2 still configured" || ok "Web2 
 $L server list >/tmp/out 2>&1; has "server list marks mounted sources" "mounted"
 
 echo "== dashboard screens (live, keys sent through a terminal)"
-(sleep 5; printf 2; sleep 3; printf 3; sleep 4; printf '\r'; sleep 3; printf 4; sleep 3; printf 5; sleep 2; printf a; sleep 1; printf '\033'; sleep 1; printf q) \
+(sleep 5; printf 3; sleep 3; printf 4; sleep 4; printf '\r'; sleep 3; printf 5; sleep 3; printf 6; sleep 2; printf a; sleep 1; printf '\033'; sleep 1; printf q) \
   | script -qfec "$L dashboard" /tmp/dash2.raw >/dev/null 2>&1; rc=$?
 [ $rc -eq 0 ] && ok "dashboard with tabs quits cleanly on q" || no "dashboard exit code $rc"
 tr -d '\033' < /tmp/dash2.raw > /tmp/dash2.txt
