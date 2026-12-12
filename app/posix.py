@@ -180,6 +180,9 @@ def uptime_hours() -> float:
 
 
 _FS_ERR_RE = None
+# routine messages every mount prints - not errors (a reboot showed "5 errors")
+_FS_INFO = ("mounted with", "mounted filesystem", "using encoding defined", "reduce reserved blocks",
+            "recovery complete", "re-mounted", "unmounting", "quota mode", "orphan cleanup")
 
 
 def fs_errors(timeout: float = 5.0) -> dict | None:
@@ -212,7 +215,7 @@ def parse_fs_errors(text: str) -> dict:
     sample: dict[str, str] = {}
     for line in text.splitlines():
         m = _FS_ERR_RE.search(line)
-        if not m:
+        if not m or any(w in line.lower() for w in _FS_INFO):
             continue
         dev = (m.group("dev") or m.group("dev2") or "?").rstrip(",:")
         counts[dev] = counts.get(dev, 0) + 1

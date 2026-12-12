@@ -39,9 +39,14 @@ def test_parse_fs_errors_counts_per_device():
         "[432341.000000] EXT4-fs error (device sda1): ext4_find_entry:1455: reading directory",
         "[432342.000000] Buffer I/O error on dev mmcblk1p2, logical block 0",
         "[432343.000000] wlan0: connected",
+        "[    6.535136] F2FS-fs (dm-41): Mounted with checkpoint version = 62ec9c34",
+        "[    6.400896] F2FS-fs (dm-41): Using encoding defined by superblock: utf8-12.1.0 with flags 0x2",
+        "[    6.401755] F2FS-fs (dm-41): Reduce reserved blocks for root = 26124",
+        "[    7.000000] EXT4-fs (sda1): mounted filesystem with ordered data mode",
     ])
     r = parse_fs_errors(log)
     assert r["count"] == 2 and r["dev"] == "dm-9" and "inconsistent node block" in r["sample"]
+    assert parse_fs_errors("\n".join(log.splitlines()[-4:])) == {"count": 0}   # mount notices only
     assert parse_fs_errors("[1.0] all good\n") == {"count": 0}
 
 
