@@ -287,9 +287,12 @@ def refused_plays(data: bytes) -> list[str]:
     return out
 
 
+PLAYS_EVERYWHERE = ("h264",)        # browsers, phones, TVs all decode it
+
+
 def parse_item(xml_text: str) -> dict:
     """Title, part id, the auto-selected subtitle and the video format of an item."""
-    info = {"title": "", "part": None, "sub_codec": None, "vcodec": "", "height": ""}
+    info = {"title": "", "part": None, "sub_codec": None, "vcodec": "", "height": "", "alts": []}
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -301,6 +304,12 @@ def parse_item(xml_text: str) -> dict:
     if v.attrib.get("grandparentTitle"):
         t = f"{v.attrib['grandparentTitle']} - {t}"
     info["title"] = f"{t} ({y})" if y else t
+    # other copies (versions) of the item that every player takes as-is
+    for m in v.findall("Media")[1:]:
+        if m.attrib.get("videoCodec", "").lower() in PLAYS_EVERYWHERE:
+            res = m.attrib.get("videoResolution", "")
+            info["alts"].append(f"{res}p {m.attrib['videoCodec']}" if res.isdigit() else
+                                f"{res or '?'} {m.attrib['videoCodec']}")
     part = v.find("Media/Part")
     if part is None:
         return info
@@ -326,7 +335,10 @@ def fix_refused_play(key: str) -> dict:
         p = _request(f"/library/parts/{i['part']}?subtitleStreamID=0&allParts=1", "PUT", timeout=15)
         return {"title": i["title"], "fixed": bool(p and p.get("status") == 200),
                 "why": f"subs:{i['sub_codec']}"}
-    return {"title": i["title"], "fixed": False, "why": f"video:{i['vcodec']} {i['height']}p"}
+    r = {"title": i["title"], "fixed": False, "why": f"video:{i['vcodec']} {i['height']}p"}
+    if i["alts"]:
+        r["alts"] = i["alts"]
+    return r
 
 
 def refused_message(r: dict) -> str:
@@ -337,8 +349,13 @@ def refused_message(r: dict) -> str:
                     "converted (off on this phone). Switched its subtitles off - press play again; "
                     "pick a text subtitle (SRT) if you need one")
         return f"{r['title']} was refused ({codec} picture subtitles) and switching them off failed"
-    return (f"{r['title']} was refused: the player can't take its video ({r['why'][6:]}) as-is and "
-            "video conversion is off - play it in an app that supports it, or another copy")
+    msg = (f"{r['title']} was refused: the player can't take its video ({r['why'][6:]}) as-is and "
+           "video conversion is off")
+    if r.get("alts"):
+        first = r["alts"][0]
+        return (f"{msg} - it has another copy every player takes ({', '.join(r['alts'])}): in Plex "
+                f"open the film, '...' → Play Version → {first.split()[0]}")
+    return f"{msg} - play it in an app that supports it (Plex app instead of a browser), or another copy"
 
 
 # ── tuning for libraries on a network mount ──────────────────────────────

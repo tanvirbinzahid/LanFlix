@@ -502,6 +502,30 @@ def test_fix_refused_play_turns_picture_subtitles_off(monkeypatch):
     assert "can't take its video (h264 816p)" in ph.refused_message(r)
 
 
+POOR_THINGS = """<MediaContainer><Video ratingKey="781366" title="Poor Things" year="2023">
+<Media videoCodec="hevc" videoResolution="1080" container="mkv"><Part id="11" file="/m/Poor Things 1080p x265.mkv">
+<Stream streamType="1" codec="hevc" height="1080"/><Stream streamType="2" codec="aac"/></Part></Media>
+<Media videoCodec="h264" videoResolution="720" container="mkv"><Part id="12" file="/m/Poor.Things.720p.x264.mkv">
+<Stream streamType="1" codec="h264" height="720"/></Part></Media>
+</Video></MediaContainer>"""
+
+
+def test_refused_hevc_names_the_copy_that_plays(monkeypatch):
+    from app import plexm
+    calls = []
+    monkeypatch.setattr(plexm, "_get", lambda p, timeout=8: {"status": 200, "body": POOR_THINGS})
+    monkeypatch.setattr(plexm, "_request", lambda p, m="GET", timeout=15: calls.append((m, p)) or {"status": 200})
+    r = ph.fix_refused_play("781366")
+    assert r == {"title": "Poor Things (2023)", "fixed": False, "why": "video:hevc 1080p", "alts": ["720p h264"]}
+    assert calls == []                                   # nothing to change on the server
+    m = ph.refused_message(r)
+    assert "another copy every player takes (720p h264)" in m and "Play Version → 720p" in m
+    one = POOR_THINGS.split("<Media videoCodec=\"h264\"")[0] + "</Video></MediaContainer>"
+    monkeypatch.setattr(plexm, "_get", lambda p, timeout=8: {"status": 200, "body": one})
+    r = ph.fix_refused_play("781366")
+    assert "alts" not in r and "Plex app instead of a browser" in ph.refused_message(r)
+
+
 def test_tuning_keeps_plex_debug_log_for_decisions():
     assert ph.tuning_targets(43200)["logDebug"] == "1"
 
