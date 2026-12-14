@@ -206,6 +206,48 @@ Plex is down for about a minute while the service restarts. Settings, servers
 and Plex data are kept. Updating Ubuntu itself: `~/ubuntu-shell`, then
 `apt update && apt full-upgrade`.
 
+## 6b. Plex's data on an ext4 SD card
+
+Android's "use as internal storage" puts the card under encrypted F2FS. On the
+Redmi that filesystem corrupted itself (thousands of `F2FS-fs … inconsistent
+node block` lines, posters vanishing, writes freezing). LANflix can instead use
+the card as a plain **ext4** disk that Android ignores:
+
+```
+~/.lanflix-android.conf
+PLEX_DISK=lanflix-sd                          # ext4 label; lanflix-disk finds, checks (e2fsck -p) and mounts it
+PLEX_DATA=/data/lanflix-sd/lanflix-plex       # Plex's folder on that disk
+PLEX_DB=/data/lanflix-plexdb                  # database stays on internal storage
+```
+
+`~/lanflix-service` refuses to start when the disk or folder can't be attached
+(Plex started on an empty folder becomes a brand-new server). `su -c "sh
+~/lanflix-disk status"` shows the disk.
+
+**Moving an adopted card to ext4** (done on the Redmi on 2026-12-14; Plex down
+~25 min, artwork re-downloads at night):
+
+1. Nobody watching; `touch ~/.lanflix-stopped; ~/lanflix-service stop`.
+2. Back up to internal storage: the database folder (check `PRAGMA
+   quick_check` with `Plex SQLite`, compare md5) and Plex's folder **without**
+   `Metadata/` and `Cache/` (busybox `tar`; files the old card can't read any
+   more fail with "Invalid argument" - only regenerable thumbnails).
+3. Release **every** mount of the old volume, including copies inside other
+   apps' mount namespaces (`busybox nsenter -t <pid> -m umount -l …` for each
+   `/proc/<pid>/mounts` that lists it), then `dmctl delete private:179,NN`
+   and `blockdev --rereadpt /dev/block/mmcblk1`. While anything holds it, the
+   kernel keeps the OLD partition table and `mmcblk1p1` is still the 16 MB
+   `android_meta` partition - check `/proc/partitions` before formatting.
+4. `sm partition disk:179,64 public` (Android writes a one-partition MBR and
+   formats it exFAT), `sm unmount public:179,65`, then `mke2fs -t ext4 -I 256
+   -m 0 -L lanflix-sd -E nodiscard /dev/block/mmcblk1p1`.
+5. Set the MBR partition type to Linux (byte 450 of sector 0: `0c` → `83`) so
+   Android never offers to "format" the card; restore the archive into the new
+   folder, `chown -R 999:999`, point the config at it, start, and check the
+   server's `machineIdentifier`, libraries, history and On Deck.
+6. `lanflix plex refresh --metadata --pause` re-downloads artwork between 1 and
+   7 AM when nobody watches.
+
 ## 7. Troubleshooting
 
 | Symptom | Fix |
