@@ -34,6 +34,20 @@ waitfor 'P=$(pgrep -f "lanflix watch" | head -1); [ -n "$P" ] && [ "$P" != "$W" 
 kill -0 "$W" 2>/dev/null && no "hung watcher left behind" || ok "the hung watcher was killed"
 waitfor '[ "$(hb_age)" -lt 10 ]' 30 && ok "the new watcher beats" || no "new watcher heartbeat"
 lanflix-svc status >/tmp/out; has "svc status shows the heartbeat" "last heartbeat"; has "svc status counts hangs" "of which hung: 1"
+# scheduled restart: set from another process 1 min ahead; the running watcher
+# picks it up and restarts the real mount at that minute
+RP0=$(pgrep -f "rclone mount" | head -1)
+AT=$(date -d "+1 min" +%H:%M)
+$L schedule set daily "$AT" --what mount --wait 0 >/tmp/out 2>&1; has "schedule set (daily $AT)" "daily $AT · mount"
+waitfor 'grep -q "Scheduled restart ($AT): restarting mount" "$LANFLIX_HOME/events.log"' 150 \
+  && ok "watcher ran the scheduled restart at $AT" || { no "scheduled restart at $AT"; tail -5 "$LANFLIX_HOME/events.log"; }
+waitfor 'grep -q "scheduled restart: ok" "$LANFLIX_HOME/events.log"' 90 && ok "scheduled restart finished ok" || no "scheduled restart result"
+RP1=$(pgrep -f "rclone mount" | head -1)
+[ -n "$RP1" ] && [ "$RP1" != "$RP0" ] && mounted && ok "mount restarted (rclone $RP0 -> $RP1) and up" || no "mount restarted ($RP0 -> $RP1)"
+sleep 25
+[ "$(grep -c "Scheduled restart ($AT): restarting" "$LANFLIX_HOME/events.log")" = 1 ] && ok "ran once for that slot" || no "ran more than once"
+$L schedule off >/dev/null; $L schedule >/tmp/out; has "schedule off" "scheduled restart: off"
+
 # restart replaces only the watcher: mount and Plex stay up, nothing marked stopped
 P0=$(pgrep -f "lanflix watch" | head -1)
 chk "lanflix-svc restart" lanflix-svc restart

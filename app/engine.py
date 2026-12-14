@@ -82,6 +82,7 @@ JAM_HEAL_S = (90.0) * _S                  # mount jammed this long -> abort + re
 CANCEL_RETRY_S = (60.0) * _S              # a cancel Plex didn't answer is retried this soon
 FS_CHECK_S = (600.0) * _S                 # kernel log scan for disk/filesystem errors
 FS_NOTE_S = (3600.0) * _S                 # repeat a storage warning at most hourly
+SCHED_CHECK_S = (20.0) * _S               # scheduled restart: how often to look
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -140,6 +141,7 @@ class Engine:
         self._jam_since: float | None = None
         self._cancel_fails = 0
         self._fs = {"next": 0.0, "note": None, "seen": 0, "last": None}
+        self._sched = {"next": 0.0, "waiting": None}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -194,6 +196,52 @@ class Engine:
             self._plex_watchdog(st)
             self._trash_guard(st)
             self._perf_tick(st)
+            self._scheduled_restart()
+
+    def _scheduled_restart(self, now_dt=None) -> None:
+        """Run the restart_schedule (schedule.py). Checked every SCHED_CHECK_S;
+        settings are re-read each time (another process - the dashboard or
+        `lanflix schedule` - may have changed them)."""
+        import datetime as dt
+
+        from . import schedule as sc
+        from .config import load as load_settings
+        now = time.monotonic()
+        if now < self._sched["next"]:
+            return
+        self._sched["next"] = now + SCHED_CHECK_S
+        cfg = load_settings(refresh=True)
+        p = sc.parse(cfg.get("restart_schedule", "off"))
+        if not p or p["kind"] == "off":
+            return
+        wait = int(cfg.get("restart_wait", "120") or 0)
+        what = cfg.get("restart_what", "all")
+
+        def viewers():
+            from .plexhealth import sessions
+            return sessions() or 0
+        verdict, slot = sc.decide(p, now_dt or dt.datetime.now(), sc.read_last(), wait, viewers)
+        if verdict == "idle":
+            return
+        label = f"{slot:%H:%M}"
+        if verdict == "late":
+            sc.write_last(slot)
+            if self._sched["waiting"] == label:
+                self.event(f"Scheduled restart ({label}) skipped: someone was watching for "
+                           f"{wait} min - next one as planned")
+            self._sched["waiting"] = None
+            return
+        if verdict == "wait":
+            if self._sched["waiting"] != label:
+                self._sched["waiting"] = label
+                self.event(f"Scheduled restart ({label}) waits: someone is watching - restarting "
+                           f"when they stop (up to {wait} min)")
+            return
+        if self.run_action("scheduled restart", lambda: sc.restart(what)):
+            sc.write_last(slot)
+            self._sched["waiting"] = None
+            self.event(f"Scheduled restart ({label}): restarting {sc.WHAT.get(what, what)}")
+            self.health.invalidate()
 
     def _edges(self, st: dict) -> None:
         cur = {"mount": st["health"].get("state"), "plex": st["plex"]["reachable"]}

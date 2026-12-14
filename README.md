@@ -120,6 +120,7 @@ Seven screens - number keys `1`-`7`, `Tab`, or `←`/`→`; on a phone just **ta
 | `settings set\|preset` · `quicklinks` · `logs -f` | settings, shortcuts, rclone/Plex/event logs |
 | `watch` · `service` · `lanflix-svc` | background self-healing (systemd, or the bundled supervisor without it): remounts a dead mount, restarts a crashed or hung Plex (never a merely busy one), says what Plex is busy with, keeps Plex's scan settings network-friendly, resumes an interrupted artwork refresh, and restarts itself if it dies |
 | `lanflix-guard status` (Android) | root guard outside Termux: SSH, netwatch and LANflix come back when Android kills Termux for memory |
+| `schedule set daily 06:00` · `schedule set weekly sun,wed 04:30` · `schedule off` | restart the mount and Plex on a timetable (`--what all\|plex\|mount`; `--wait 0..240` min for viewers, then that day is skipped). The mount restart also frees reads stuck on it. Dashboard: Services screen `t`, or the actions menu |
 | `streams` | what Plex is playing and how far ahead the cache is (play-aware prefetch in `watch`: reads ahead of the viewer, follows seeks, warms the next episode; rclone pulls with parallel chunk streams) |
 | `plex tune [--apply]` · `plex refresh --metadata` | network-friendly Plex settings · full artwork refresh that survives restarts and gives way to playback (`--pause`, `--cancel`) |
 

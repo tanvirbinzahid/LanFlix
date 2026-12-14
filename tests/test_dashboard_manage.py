@@ -514,3 +514,39 @@ def test_watcher_detection_and_mount_stop_marker(monkeypatch, tmp_path):
     (tmp_path / "mount.user-stopped").write_text("1")          # stopped by another process
     assert rclone.RcloneManager.stopped_by_user()
     assert services.fmt_age(45) == "45 s" and services.fmt_age(7300) == "2 h 01 m"
+
+
+def test_dashboard_schedule_form(tmp_path, monkeypatch):
+    from app import config
+    from app import schedule as sc  # noqa: F401
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "_cache", None)
+    d, _ = _dash(monkeypatch)
+    d.key("2")
+    d.views["services"].loader.wait()
+    text = "\n".join("".join(t for t, _ in r) for r in d.screen(90, 40))
+    assert "scheduled restart: off" in text
+    d.key("t")
+    f = d.modal
+    assert isinstance(f, tui_views.Form) and f.title == "SCHEDULED RESTART"
+    assert f.values()["when"] == "daily"            # off -> the form offers daily 06:00
+    for k in ("ENTER", "ENTER", "ENTER", "ENTER"):  # Repeat, Time, Restart, If watching -> save
+        d.key(k)
+    assert d.modal is None, getattr(f, "err", "")
+    c = config.load()
+    assert (c["restart_schedule"], c["restart_what"], c["restart_wait"]) == ("daily 06:00", "all", "120")
+    text = "\n".join("".join(t for t, _ in r) for r in d.screen(90, 40))
+    assert "scheduled restart: daily 06:00 · mount + Plex" in text
+    d.key("t")                                      # weekly with a bad day -> error, nothing saved
+    d.key("RIGHT")
+    assert d.modal.values()["when"] == "weekly"
+    d.key("ENTER")
+    d.modal.fields[1]["value"] = "funday"
+    for k in ("ENTER", "ENTER", "ENTER", "ENTER"):
+        d.key(k)
+    assert d.modal is not None and "days like sun,wed" in d.modal.err
+    d.key("ESC")
+    assert config.load()["restart_schedule"] == "daily 06:00"
+    d.key(":")
+    assert any(it[0] == "Scheduled restart…" for it in d.modal.items)
+    assert tui.Dashboard._schedule_hint() == "daily 06:00 · mount + Plex"

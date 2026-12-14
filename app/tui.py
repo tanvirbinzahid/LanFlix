@@ -616,6 +616,7 @@ class Dashboard:
             ("Remount the library", "restart rclone (fixes most 'film won't start')",
              lambda: self.careful("remounting", svc("rclone", "restart", "remount"), "REMOUNT")),
             ("Restart the watcher", "the background healer (lanflix watch)", svc("watcher", "restart", "restart watcher")),
+            ("Scheduled restart…", self._schedule_hint(), self.schedule_form),
             ("Scan all Plex libraries", "look for new films now",
              lambda: self.act("scan all", PlexManager.scan_all)),
             ("Test all sources", "check every server answers",
@@ -627,6 +628,63 @@ class Dashboard:
             ("Quit", "leave the dashboard (healing goes on in the watcher)", lambda: setattr(self, "_quit", True)),
         ]
         self.modal = Menu("ACTIONS", items, note="↑↓ + Enter, a number, or tap · Esc closes")
+
+    @staticmethod
+    def _schedule_hint() -> str:
+        from . import schedule as sc
+        from .config import load as load_settings
+        c = load_settings(refresh=True)
+        return "off - set daily / weekly" if sc.parse(c.get("restart_schedule", "off")) in (None, {"kind": "off"}) \
+            else sc.normalize(c["restart_schedule"]) + " · " + sc.WHAT.get(c.get("restart_what", "all"), "")
+
+    def schedule_form(self):
+        """Edit the scheduled restart (daily / weekly, times, what, waiting)."""
+        from . import schedule as sc
+        from .config import load as load_settings
+        from .config import save as save_settings
+        from .tui_views import Form
+        cfg = load_settings(refresh=True)
+        p = sc.parse(cfg.get("restart_schedule", "off")) or {"kind": "off"}
+        times = ",".join(f"{h:02d}:{m:02d}" for h, m in p.get("times", [(6, 0)]))
+        days = ",".join(sc.DAYS[d] for d in p.get("days", [6])) if p["kind"] == "weekly" else "sun"
+        waits = {"0": "don't wait", "30": "30 min", "60": "1 hour", "120": "2 hours", "240": "4 hours"}
+        wl = list(waits.values())
+
+        def submit(v):
+            if v["when"] == "off":
+                spec = "off"
+            else:
+                spec = sc.normalize(f"{v['when']} {v['days']} {v['time']}" if v["when"] == "weekly"
+                                    else f"daily {v['time']}")
+                if spec is None:
+                    return ("time like 06:00 (several: 06:00,18:00)" if v["when"] == "daily" else
+                            "days like sun,wed and a time like 04:30")
+            upd = {"restart_schedule": spec, "restart_what": v["what"].split()[0],
+                   "restart_wait": next(k for k, t in waits.items() if t == v["wait"])}
+            cfg2 = save_settings(upd)
+            if any(cfg2.get(k) != x for k, x in upd.items()):
+                return "could not save (settings file unreadable?)"
+            self.say("scheduled restart: " + sc.describe(spec, upd["restart_what"], upd["restart_wait"]))
+            self.views["services"].loader.refresh(self.snapshot)
+            return None
+
+        weekly = lambda v: v["when"] == "weekly"   # noqa: E731
+        on = lambda v: v["when"] != "off"          # noqa: E731
+        whats = ["all (mount + Plex)", "plex", "mount"]
+        self.modal = Form("SCHEDULED RESTART", [
+            {"key": "when", "label": "Repeat", "kind": "choice", "choices": ["daily", "weekly", "off"],
+             "value": "daily" if p["kind"] == "off" else p["kind"], "hint": "←→ to choose"},
+            {"key": "days", "label": "Days", "value": days, "when": weekly,
+             "hint": "mon,tue,wed,thu,fri,sat,sun - comma separated"},
+            {"key": "time", "label": "Time", "value": times, "when": on,
+             "hint": "24 h clock, phone's time zone; several: 06:00,18:00"},
+            {"key": "what", "label": "Restart", "kind": "choice", "choices": whats, "when": on,
+             "value": next((w for w in whats if w.split()[0] == cfg.get("restart_what", "all")), whats[0]),
+             "hint": "the mount restart also frees reads stuck on it"},
+            {"key": "wait", "label": "If watching", "kind": "choice", "choices": wl, "when": on,
+             "value": waits.get(str(cfg.get("restart_wait", "120")), "2 hours"),
+             "hint": "wait this long for viewers to stop, then skip that day"},
+        ], submit, note="Runs inside the watcher (lanflix watch). Parts stopped on purpose are left alone.")
 
     def help(self):
         from .tui_views import Info

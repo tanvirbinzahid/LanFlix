@@ -96,6 +96,11 @@ DEFAULTS: dict = {
     # playback is a write ("An error occurred loading items to play").
     # "any" = as soon as nobody is watching.
     "plex_heavy_hours": "1-7",
+    # Scheduled restart (see schedule.py): "off", "daily 06:00",
+    # "weekly sun,wed 04:30" (several times: "daily 06:00,18:00").
+    "restart_schedule": "off",
+    "restart_what": "all",            # all = mount then Plex | plex | mount
+    "restart_wait": "120",            # minutes to wait for viewers, then skip; "0" = don't wait
     # Linux only: mount with --allow-other so the 'plex' user can read it
     # (needs user_allow_other in /etc/fuse.conf). Ignored on Windows.
     "allow_other": False,
@@ -142,6 +147,8 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "io_timeout": {"30s", "60s", "2m", "5m"},
     "conn_timeout": {"10s", "15s", "30s", "60s"},
     "plex_heavy_hours": {"0-6", "1-7", "2-8", "3-9", "23-7", "any"},
+    "restart_what": {"all", "plex", "mount"},
+    "restart_wait": {"0", "30", "60", "120", "240"},
 }
 _RANGES: dict[str, tuple[float, float]] = {   # key -> (lo, hi) inclusive
     "poll_interval": (0.5, 10),
@@ -222,6 +229,9 @@ def normalize_cache_age(value) -> str | None:
 def _valid_value(key, value) -> bool:
     if key == "links":
         return _valid_links(value)
+    if key == "restart_schedule":
+        from .schedule import normalize
+        return isinstance(value, str) and normalize(value) == value
     if key == "vfs_cache_max_size":
         return normalize_cache_size(value) == str(value)
     if key == "vfs_cache_max_age":

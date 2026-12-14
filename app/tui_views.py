@@ -1039,8 +1039,8 @@ STATE_WORD = {"ok": ("running", "ok"), "warn": ("check", "warn"), "bad": ("PROBL
 
 class ServicesView(View):
     name, title = "services", "Services"
-    help = "↑↓ select · Enter/r restart · s start · x stop · l its log · R refresh"
-    help_short = "Enter restart s start x stop l log"
+    help = "↑↓ select · Enter/r restart · s start · x stop · l its log · t scheduled restart · R refresh"
+    help_short = "Enter restart s start x stop l log t schedule"
     REFRESH_S = 4.0
 
     def __init__(self):
@@ -1080,6 +1080,9 @@ class ServicesView(View):
         if k == "R":
             self.loader.refresh(ui.snapshot)
             return True
+        if k == "t" and hasattr(ui, "schedule_form"):
+            ui.schedule_form()
+            return True
         if not its:
             return False
         it = its[self.cur]
@@ -1112,8 +1115,14 @@ class ServicesView(View):
             return [st], None
         its = self.loader.data or []
         heal = ui.mode_text() if hasattr(ui, "mode_text") else ""
+        from . import schedule as sc
+        from .config import load as load_settings
+        c = load_settings()
+        sched = sc.describe(c.get("restart_schedule", "off"), c.get("restart_what", "all"), c.get("restart_wait", "120"))
         rows: list[Row] = [[("  healing: ", "dim"), (heal, "accent"),
-                            ("  · failed heals retried every 30 min · hung watcher restarted", "dim")], []]
+                            ("  · failed heals retried every 30 min · hung watcher restarted", "dim")],
+                           [("  scheduled restart: ", "dim"), (sched[: max(10, width - 24)], "accent" if sched != "off" else "dim"),
+                            ("  (t to change)", "dim")], []]
         focus = None
         nw = 18 if width >= 60 else 14
         for i, it in enumerate(its):

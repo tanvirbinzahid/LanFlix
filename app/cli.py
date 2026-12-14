@@ -407,6 +407,13 @@ def build_parser() -> argparse.ArgumentParser:
     lg.add_argument("--level", choices=["all", "warn", "error"], default="all")
     lg.add_argument("--grep")
 
+    sc = cmd("schedule", m.schedule, "restart the mount/Plex on a timetable: daily or weekly, at set times")
+    sc.add_argument("action", nargs="?", default="show", choices=["show", "set", "off"])
+    sc.add_argument("args", nargs="*", help="daily 06:00 | weekly sun,wed 04:30 (several times: 06:00,18:00)")
+    sc.add_argument("--what", choices=["all", "plex", "mount"], help="what to restart (default: all = mount + Plex)")
+    sc.add_argument("--wait", choices=["0", "30", "60", "120", "240"],
+                    help="minutes to wait while someone watches, then skip (0 = restart anyway)")
+
     w = cmd("watch", m.watch, "auto-heal + Plex watchdog + trash guard (foreground)")
     w.add_argument("--mount", action="store_true", help="mount at start if not mounted")
     w.add_argument("--allow-other", action="store_true")

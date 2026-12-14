@@ -894,3 +894,39 @@ def service(a) -> int:
     subprocess.run(sc + ["daemon-reload"], capture_output=True, timeout=60)
     out(OK, f"removed {UNIT_NAME}")
     return 0
+
+
+# ── scheduled restarts ───────────────────────────────────────────────────
+def schedule(a) -> int:
+    from . import schedule as sc
+    from .config import load as load_settings
+    from .config import save as save_settings
+    upd: dict = {}
+    if a.action == "off":
+        upd["restart_schedule"] = "off"
+    elif a.action == "set":
+        spec = sc.normalize(" ".join(a.args))
+        if not a.args or spec is None:
+            print("  [!!] not a schedule. Examples:\n"
+                  "       lanflix schedule set daily 06:00\n"
+                  "       lanflix schedule set daily 06:00,18:00 --what plex\n"
+                  "       lanflix schedule set weekly sun,wed 04:30 --wait 60")
+            return 2
+        upd["restart_schedule"] = spec
+    if a.what:
+        upd["restart_what"] = a.what
+    if a.wait:
+        upd["restart_wait"] = a.wait
+    cfg = save_settings(upd) if upd else load_settings(refresh=True)
+    if upd and any(cfg.get(k) != v for k, v in upd.items()):
+        print("  [!!] could not save the schedule (settings file unreadable?)")
+        return 1
+    print(f"  scheduled restart: {sc.describe(cfg['restart_schedule'], cfg['restart_what'], cfg['restart_wait'])}")
+    last = sc.read_last()
+    if last and cfg["restart_schedule"] != "off":
+        print(f"  last handled: {last}")
+    if cfg["restart_schedule"] != "off":
+        from .services import watcher_running
+        if not watcher_running():
+            print("  [!] no watcher is running - schedules run inside `lanflix watch` (lanflix-svc start)")
+    return 0
