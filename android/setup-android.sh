@@ -133,7 +133,7 @@ Plex Media Serv
 fi
 
 say "Termux commands"
-for f in lanflix lanflix-service lanflix-update lanflix-netwatch lanflix-guard lanflix-disk ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done
+for f in lanflix lanflix-service lanflix-update lanflix-netwatch lanflix-guard lanflix-disk lanflix-art ubuntu-shell; do install -m 755 "$HERE/android/$f" "$HOME/$f"; done
 mkdir -p "$HOME/.termux/boot"
 install -m 755 "$HERE/android/boot-lanflix.sh" "$HOME/.termux/boot/20-lanflix.sh"
 ok "~/lanflix  ~/lanflix-service  ~/lanflix-update  ~/ubuntu-shell  (+ Termux:Boot hook)"

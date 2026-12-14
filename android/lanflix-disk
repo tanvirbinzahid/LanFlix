@@ -30,14 +30,15 @@ mount)
   fi
   # -p: fix what is safe to fix without asking. 0 = clean, 1 = fixed,
   # 2 = fixed (reboot advised); 4+ = damage it would not fix -> don't mount.
-  $E2FSCK -p "$D" >/dev/null 2>&1
+  # LANFLIX_FSCK=-y (artwork only - nothing irreplaceable) repairs everything.
+  $E2FSCK ${LANFLIX_FSCK:--p} "$D" >/dev/null 2>&1
   rc=$?
   if [ "$rc" -ge 4 ]; then
     echo "$D ($LABEL): filesystem check found damage it can't fix safely (e2fsck code $rc) - not mounting"
     exit 3
   fi
   [ "$rc" -ne 0 ] && echo "$D ($LABEL): filesystem check repaired errors (code $rc)"
-  mkdir -p "$MNT" && mount -t ext4 -o noatime,nosuid,nodev "$D" "$MNT" || { echo "$D: mount failed"; exit 4; }
+  mkdir -p "$MNT" && mount -t ext4 -o noatime,nosuid,nodev,errors=remount-ro "$D" "$MNT" || { echo "$D: mount failed"; exit 4; }
   echo "$D ($LABEL) mounted at $MNT"
   ;;
 status)

@@ -43,6 +43,12 @@ if [ -n "${PLEX_DB:-}" ]; then
       exit 1; }
   fi
 fi
+# Optional: Plex's ARTWORK (tens of GB) on an ext4 SD card, see lanflix-art.
+# ~/.lanflix-android.conf:  PLEX_ART_DISK=lanflix-sd  PLEX_ART=/data/lanflix-sd/plex-art
+# A missing card only means blank posters - Plex starts anyway.
+if [ -n "${PLEX_ART_DISK:-}" ]; then
+  su -c "sh '$HOME/lanflix-art' '$ROOTFS' '$PLEX_ART_DISK' '${PLEX_ART:-/data/lanflix-sd/plex-art}'" >&2
+fi
 # The phone's own storage (Download, Movies, …) appears READ-ONLY at /mnt/phone,
 # so Plex libraries can use local files.  PHONE_STORAGE=off in
 # ~/.lanflix-android.conf turns it off. Never left attached writable.
