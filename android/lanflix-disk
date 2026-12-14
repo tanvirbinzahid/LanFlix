@@ -1,5 +1,6 @@
 #!/system/bin/sh
 # lanflix-disk mount|status [LABEL] [MOUNTPOINT]          (runs as root, via su)
+#   LANFLIX_DISK_IMG=/mnt/media_rw/*/lanflix/plex.img  - the disk is an image file
 #
 # Plex's data on its own ext4 disk - an SD card LANflix formatted, instead of
 # Android's "use as internal storage" (encrypted F2FS, which corrupted itself
@@ -30,6 +31,25 @@ mount)
     umount -l "$MNT" 2>/dev/null
   fi
   D=$(dev)
+  # LANFLIX_DISK_IMG: the ext4 disk is a FILE on a card Android mounts itself
+  # (exFAT, normal portable storage), e.g. /mnt/media_rw/*/lanflix/plex.img.
+  # Waits up to 90 s for Android to mount the card after boot.
+  if [ -z "$D" ] && [ -n "${LANFLIX_DISK_IMG:-}" ]; then
+    n=0; IMG=""
+    while [ $n -lt 45 ]; do
+      for f in $LANFLIX_DISK_IMG; do [ -f "$f" ] && { IMG=$f; break; }; done
+      [ -n "$IMG" ] && break
+      sleep 2; n=$((n+1))
+    done
+    if [ -n "$IMG" ]; then
+      L=$(losetup -j "$IMG" 2>/dev/null | cut -d: -f1 | head -1)
+      [ -n "$L" ] || L=$(losetup -fs "$IMG" 2>/dev/null)
+      [ -n "$L" ] && D=$(dev)
+      [ -z "$D" ] && echo "$IMG attached as ${L:-nothing} but no ext4 '$LABEL' on it"
+    else
+      echo "disk image $LANFLIX_DISK_IMG not found (SD card missing or not mounted by Android)"
+    fi
+  fi
   if [ -z "$D" ] || [ ! -b "$D" ]; then
     echo "no ext4 disk labelled '$LABEL' (SD card missing, unreadable or not formatted)"
     exit 2

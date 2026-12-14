@@ -15,12 +15,13 @@ FC=/sys/fs/fuse/connections
 grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
 # Optional: keep Plex's data on another volume. ~/.lanflix-android.conf:
 #   PLEX_DISK=lanflix-sd  PLEX_DATA=/data/lanflix-sd/lanflix-plex   (an ext4 SD card, see lanflix-disk)
+#   + PLEX_DISK_IMG=/mnt/media_rw/*/lanflix/plex.img                 (that ext4 disk as a file on an exFAT card)
 #   PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex                         (a card Android adopted)
 # If it can't be attached we stop: Plex started on an empty folder comes up as
 # a brand-new server (no libraries, no settings).
 [ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
 if [ -n "${PLEX_DISK:-}" ]; then
-  su -c "sh '$HOME/lanflix-disk' mount '$PLEX_DISK' '${PLEX_DISK_MNT:-/data/lanflix-sd}'" >&2 || {
+  su -c "LANFLIX_DISK_IMG='${PLEX_DISK_IMG:-}' sh '$HOME/lanflix-disk' mount '$PLEX_DISK' '${PLEX_DISK_MNT:-/data/lanflix-sd}'" >&2 || {
     echo "ERROR: Plex's disk '$PLEX_DISK' is not available - not starting (see docs/ANDROID.md)" >&2
     exit 1; }
 fi
