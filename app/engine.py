@@ -79,6 +79,11 @@ ACTION_STUCK_S = (600.0) * _S             # an action running longer is released
 DRAIN_GRACE_S = (600.0) * _S              # queued metadata still running this long after a pause
 DRAIN_EVERY_S = (3600.0) * _S             # at most one queue-clearing restart per hour
 JAM_HEAL_S = (90.0) * _S                  # mount jammed this long -> abort + remount
+# smaller jam: this many unanswered reads for STUCK_HEAL_S -> reset when nobody watches
+STUCK_WAITING = int(os.environ.get("LANFLIX_STUCK_WAITING", "100") or 100)
+STUCK_HEAL_S = (300.0) * _S
+STUCK_CHECK_S = (60.0) * _S               # ask Plex for viewers at most this often
+STUCK_EVERY_S = (1800.0) * _S             # at most one such reset per 30 min
 CANCEL_RETRY_S = (60.0) * _S              # a cancel Plex didn't answer is retried this soon
 FS_CHECK_S = (600.0) * _S                 # kernel log scan for disk/filesystem errors
 FS_NOTE_S = (3600.0) * _S                 # repeat a storage warning at most hourly
@@ -142,6 +147,7 @@ class Engine:
         self._cancel_fails = 0
         self._fs = {"next": 0.0, "note": None, "seen": 0, "last": None}
         self._sched = {"next": 0.0, "waiting": None}
+        self._stuck = {"since": None, "next": 0.0, "last": -1e18, "noted": False}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -197,6 +203,59 @@ class Engine:
             self._trash_guard(st)
             self._perf_tick(st)
             self._scheduled_restart()
+            self._stuck_reads(st)
+
+    def _stuck_reads(self, st: dict, now: float | None = None) -> None:
+        """A smaller jam than JAM_WAITING: >= STUCK_WAITING reads unanswered
+        for STUCK_HEAL_S while listings still work (2026-12-14: 860 stuck
+        reads, films wouldn't start, the 1,000 alarm never fired). Another
+        stream may still play next to it, so this reset waits for nobody
+        watching; the big jam alarm (_heal_jam) doesn't wait."""
+        from .rclone import RcloneManager
+        now = time.monotonic() if now is None else now
+        s = self._stuck
+        waiting = st["health"].get("fuse_waiting")
+        if waiting is None or waiting < STUCK_WAITING or st["health"].get("state") == "jammed":
+            s["since"], s["noted"] = None, False
+            return
+        if s["since"] is None:
+            s["since"] = now
+        if (now - s["since"] < STUCK_HEAL_S or now < s["next"] or now - s["last"] < STUCK_EVERY_S
+                or self._busy or RcloneManager.stopped_by_user() or not bool(load().get("auto_heal", True))):
+            return
+        s["next"] = now + STUCK_CHECK_S
+        mins = int((now - s["since"]) / 60) or 1
+        from .plexhealth import sessions
+        n = sessions() or 0
+        if n:
+            if not s["noted"]:
+                s["noted"] = True
+                self.event(f"Mount: {waiting:,} reads stuck for {mins} min (films may not start) - "
+                           f"{n} watching, so the reset waits until they stop")
+            return
+        s["last"] = now
+        s["since"], s["noted"] = None, False
+        self.event(f"Mount: {waiting:,} reads stuck for {mins} min - films may not start. Nobody "
+                   "watching: resetting the mount")
+        self._reset_mount("remount_stuck")
+
+    def _reset_mount(self, name: str) -> None:
+        """Release every read stuck on the mount and mount again (background)."""
+        from .rclone import RcloneManager, current_mount, fuse_abort
+        self.health.reconnecting = True
+        self.health.invalidate()
+
+        def reset():
+            aborted = fuse_abort(current_mount())
+            r = RcloneManager.restart(timeout=120)
+            return {**r, "msg": ("stuck requests released; " if aborted else "") + str(r.get("msg", ""))}
+
+        def done(r):
+            self.health.reconnecting = False
+            self.health.invalidate()
+            self.event(f"Mount reset: {r.get('msg', '')}" if r.get("ok")
+                       else f"Mount reset FAILED: {r.get('msg', '')}")
+        self.run_action(name, reset, done)
 
     def _scheduled_restart(self, now_dt=None) -> None:
         """Run the restart_schedule (schedule.py). Checked every SCHED_CHECK_S;
@@ -317,7 +376,6 @@ class Engine:
         for 15 h). Playback is already broken, so this doesn't wait for an
         empty house: abort the FUSE connection (frees every stuck process at
         once) and mount again."""
-        from .rclone import RcloneManager, current_mount, fuse_abort
         self._jam_since = self._jam_since or now
         if now - self._jam_since < JAM_HEAL_S:
             return
@@ -329,20 +387,7 @@ class Engine:
                    f"{int((now - self._jam_since) / 60) or 1} min - films can't start. Resetting the "
                    f"mount ({label})")
         self._jam_since = None
-        self.health.reconnecting = True
-        self.health.invalidate()
-
-        def reset():
-            aborted = fuse_abort(current_mount())
-            r = RcloneManager.restart(timeout=120)
-            return {**r, "msg": ("stuck requests released; " if aborted else "") + str(r.get("msg", ""))}
-
-        def done(r):
-            self.health.reconnecting = False
-            self.health.invalidate()
-            self.event(f"Mount reset: {r.get('msg', '')}" if r.get("ok")
-                       else f"Mount reset FAILED: {r.get('msg', '')}")
-        self.run_action("remount_jam", reset, done)
+        self._reset_mount("remount_jam")
 
     def _plex_watchdog(self, st: dict) -> None:
         if not bool(load().get("plex_watchdog", True)):

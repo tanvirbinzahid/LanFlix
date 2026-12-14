@@ -166,3 +166,68 @@ def test_dashboard_fits_every_width(width):
         assert s in text, (width, s)
     for r in rows[1:]:
         assert sum(len(t) for t, _ in r) <= max(40, width), (width, "".join(t for t, _ in r))
+
+
+def test_stuck_reads_reset_after_5_min_when_nobody_watches(monkeypatch):
+    from app import engine as E
+    from app import plexhealth, rclone
+    e = E.Engine.__new__(E.Engine)
+    e._stuck = {"since": None, "next": 0.0, "last": -1e18, "noted": False}
+    e._busy = False
+    e.events, resets = [], []
+    e.event = e.events.append
+    e._reset_mount = resets.append
+    viewers = {"n": 1}
+    monkeypatch.setattr(plexhealth, "sessions", lambda: viewers["n"])
+    monkeypatch.setattr(rclone.RcloneManager, "stopped_by_user", staticmethod(lambda: False))
+    st = lambda w, state="ok": {"health": {"fuse_waiting": w, "state": state}}   # noqa: E731
+    e._stuck_reads(st(860), now=0.0)
+    e._stuck_reads(st(860), now=E.STUCK_HEAL_S - 1)
+    assert not resets and not e.events                       # not 5 min yet
+    e._stuck_reads(st(860), now=E.STUCK_HEAL_S + 1)          # someone watching: wait, say it once
+    e._stuck_reads(st(860), now=E.STUCK_HEAL_S + 1 + E.STUCK_CHECK_S)
+    assert not resets and len(e.events) == 1 and "the reset waits until they stop" in e.events[0]
+    viewers["n"] = 0
+    e._stuck_reads(st(860), now=E.STUCK_HEAL_S + 2 + 2 * E.STUCK_CHECK_S)
+    assert resets == ["remount_stuck"] and "860 reads stuck" in e.events[-1]
+    t0 = E.STUCK_HEAL_S + 2 + 2 * E.STUCK_CHECK_S
+    for dt_ in (60, E.STUCK_HEAL_S + 120):                   # still stuck: not again within 30 min
+        e._stuck_reads(st(500), now=t0 + dt_)
+    assert resets == ["remount_stuck"]
+    e._stuck_reads(st(500), now=t0 + E.STUCK_EVERY_S + 1)
+    assert resets == ["remount_stuck"] * 2
+
+
+def test_stuck_reads_ignores_short_bursts_and_the_big_jam(monkeypatch):
+    from app import engine as E
+    from app import plexhealth, rclone
+    e = E.Engine.__new__(E.Engine)
+    e._stuck = {"since": None, "next": 0.0, "last": -1e18, "noted": False}
+    e._busy = False
+    e.events, resets = [], []
+    e.event = e.events.append
+    e._reset_mount = resets.append
+    monkeypatch.setattr(plexhealth, "sessions", lambda: 0)
+    monkeypatch.setattr(rclone.RcloneManager, "stopped_by_user", staticmethod(lambda: False))
+    st = lambda w, state="ok": {"health": {"fuse_waiting": w, "state": state}}   # noqa: E731
+    e._stuck_reads(st(150), now=0.0)
+    e._stuck_reads(st(40), now=200.0)                        # dropped below: the clock restarts
+    e._stuck_reads(st(150), now=310.0)
+    e._stuck_reads(st(150), now=500.0)
+    assert not resets
+    e._stuck_reads(st(5000, "jammed"), now=9000.0)           # the jam alarm handles that one
+    e._stuck_reads(st(None), now=9500.0)                     # Windows / unreadable counter
+    assert not resets and e._stuck["since"] is None
+    monkeypatch.setattr(rclone.RcloneManager, "stopped_by_user", staticmethod(lambda: True))
+    e._stuck_reads(st(150), now=10000.0)
+    e._stuck_reads(st(150), now=10000.0 + E.STUCK_HEAL_S + 1)
+    assert not resets                                        # mount stopped on purpose
+    from app import config
+    monkeypatch.setattr(rclone.RcloneManager, "stopped_by_user", staticmethod(lambda: False))
+    monkeypatch.setattr(E, "load", lambda refresh=False: {**config.DEFAULTS, "auto_heal": False})
+    e._stuck_reads(st(150), now=20000.0)
+    e._stuck_reads(st(150), now=20000.0 + E.STUCK_HEAL_S + 1)
+    assert not resets                                        # auto-heal switched off
+    monkeypatch.setattr(E, "load", lambda refresh=False: dict(config.DEFAULTS))
+    e._stuck_reads(st(150), now=20000.0 + E.STUCK_HEAL_S + 2)
+    assert resets == ["remount_stuck"]

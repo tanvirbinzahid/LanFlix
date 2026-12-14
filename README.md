@@ -101,6 +101,9 @@ Seven screens - number keys `1`-`7`, `Tab`, or `←`/`→`; on a phone just **ta
 - **Mount**: a dead mount is remounted; a jammed one (rclone stopped answering) is released and
   remounted. After 3 quick tries it keeps trying **every 30 min** instead of giving up, so it
   follows a source server that comes back hours later. A mount you stop on purpose stays down.
+  A smaller jam - 100+ reads unanswered for 5 min while folders still list (films won't start,
+  other streams may still play) - is reset as soon as nobody is watching (at most every 30 min;
+  `LANFLIX_STUCK_WAITING` changes the 100).
 - **Plex**: restarted when its API goes silent, started again when it crashes (with backoff),
   never restarted for being merely busy.
 - **Watcher** (`lanflix watch`): an error in one check is logged and skipped; it is restarted by
