@@ -22,7 +22,7 @@ EMPTY=/data/lanflix-art-offline
 
 target_of() { printf '%s' "$1" | sed 's/ /\\040/g'; }
 bound() { grep -qF " $(target_of "$1") " /proc/mounts 2>/dev/null; }
-release() { while bound "$1"; do umount "$1" 2>/dev/null || umount -l "$1" || break; done; }
+release() { n=0; while bound "$1" && [ $n -lt 5 ]; do umount "$1" 2>/dev/null || umount -l "$1"; n=$((n+1)); done; }
 
 ok=1
 # artwork may be repaired with -y: the worst case is lost posters

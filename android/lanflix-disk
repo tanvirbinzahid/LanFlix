@@ -22,7 +22,13 @@ mounted() { grep -q " $MNT ext4 " /proc/mounts 2>/dev/null; }
 
 case "$ACT" in
 mount)
-  if mounted; then echo "$MNT: already mounted"; exit 0; fi
+  if mounted; then
+    # a card that dropped off the bus stays "mounted" - check it still answers
+    MD=$(awk -v m="$MNT" '$2==m && $3=="ext4" {print $1; exit}' /proc/mounts)
+    if [ -b "$MD" ] && timeout 10 ls "$MNT" >/dev/null 2>&1; then echo "$MNT: already mounted"; exit 0; fi
+    echo "$MNT: disk gone or not answering ($MD) - releasing the dead mount"
+    umount -l "$MNT" 2>/dev/null
+  fi
   D=$(dev)
   if [ -z "$D" ] || [ ! -b "$D" ]; then
     echo "no ext4 disk labelled '$LABEL' (SD card missing, unreadable or not formatted)"
