@@ -1,0 +1,49 @@
+#!/system/bin/sh
+# lanflix-disk mount|status [LABEL] [MOUNTPOINT]          (runs as root, via su)
+#
+# Plex's data on its own ext4 disk - an SD card LANflix formatted, instead of
+# Android's "use as internal storage" (encrypted F2FS, which corrupted itself
+# on this phone: 6,000+ "inconsistent node block" errors, posters lost).
+# Finds the disk by its label, checks it (e2fsck -p) and mounts it.
+# Exit 0 = mounted; anything else = not mounted, and the caller must NOT start
+# Plex (it would start on an empty folder as a brand-new server).
+ACT=${1:-status}
+LABEL=${2:-lanflix-sd}
+MNT=${3:-/data/lanflix-sd}
+BLKID=/system/bin/blkid
+E2FSCK=/system/bin/e2fsck
+
+dev() {
+  $BLKID 2>/dev/null | while IFS= read -r l; do
+    case "$l" in *"LABEL=\"$LABEL\""*'TYPE="ext4"'*) echo "${l%%:*}"; break ;; esac
+  done
+}
+mounted() { grep -q " $MNT ext4 " /proc/mounts 2>/dev/null; }
+
+case "$ACT" in
+mount)
+  if mounted; then echo "$MNT: already mounted"; exit 0; fi
+  D=$(dev)
+  if [ -z "$D" ] || [ ! -b "$D" ]; then
+    echo "no ext4 disk labelled '$LABEL' (SD card missing, unreadable or not formatted)"
+    exit 2
+  fi
+  # -p: fix what is safe to fix without asking. 0 = clean, 1 = fixed,
+  # 2 = fixed (reboot advised); 4+ = damage it would not fix -> don't mount.
+  $E2FSCK -p "$D" >/dev/null 2>&1
+  rc=$?
+  if [ "$rc" -ge 4 ]; then
+    echo "$D ($LABEL): filesystem check found damage it can't fix safely (e2fsck code $rc) - not mounting"
+    exit 3
+  fi
+  [ "$rc" -ne 0 ] && echo "$D ($LABEL): filesystem check repaired errors (code $rc)"
+  mkdir -p "$MNT" && mount -t ext4 -o noatime,nosuid,nodev "$D" "$MNT" || { echo "$D: mount failed"; exit 4; }
+  echo "$D ($LABEL) mounted at $MNT"
+  ;;
+status)
+  D=$(dev)
+  echo "disk: ${D:-not found} (label $LABEL)"
+  if mounted; then df -h "$MNT" | tail -1; else echo "$MNT: not mounted"; fi
+  ;;
+*) echo "usage: lanflix-disk mount|status [LABEL] [MOUNTPOINT]" >&2; exit 64 ;;
+esac

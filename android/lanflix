@@ -13,12 +13,21 @@ done
 # (thousands of unanswered requests) and to release it.
 FC=/sys/fs/fuse/connections
 grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
-# Optional: keep Plex's data on another volume (e.g. an SD card adopted as
-# internal storage). ~/.lanflix-android.conf:  PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex
+# Optional: keep Plex's data on another volume. ~/.lanflix-android.conf:
+#   PLEX_DISK=lanflix-sd  PLEX_DATA=/data/lanflix-sd/lanflix-plex   (an ext4 SD card, see lanflix-disk)
+#   PLEX_DATA=/mnt/expand/<uuid>/lanflix-plex                         (a card Android adopted)
+# If it can't be attached we stop: Plex started on an empty folder comes up as
+# a brand-new server (no libraries, no settings).
 [ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
+if [ -n "${PLEX_DISK:-}" ]; then
+  su -c "sh '$HOME/lanflix-disk' mount '$PLEX_DISK' '${PLEX_DISK_MNT:-/data/lanflix-sd}'" >&2 || {
+    echo "ERROR: Plex's disk '$PLEX_DISK' is not available - not starting (see docs/ANDROID.md)" >&2
+    exit 1; }
+fi
 if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " /proc/mounts 2>/dev/null; then
-  su -c "mkdir -p '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || \
-    echo "WARNING: could not attach PLEX_DATA=$PLEX_DATA" >&2
+  su -c "[ -d '$PLEX_DATA' ] && mkdir -p '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || {
+    echo "ERROR: Plex data folder PLEX_DATA=$PLEX_DATA could not be attached - not starting (see docs/ANDROID.md)" >&2
+    exit 1; }
 fi
 # Optional: Plex's DATABASE on fast internal storage while the rest (artwork)
 # stays on PLEX_DATA. A database on an SD card makes every cold page load take
