@@ -30,7 +30,7 @@ def blocked_readers(mount: str, proc: str = "/proc") -> list[dict]:
     caller tell a slow read (moves) from a hung one (doesn't)."""
     if not mount:
         return []
-    m = mount.rstrip("/") + "/"
+    m = str(mount).rstrip("/") + "/"
     out = []
     try:
         pids = [d for d in os.listdir(proc) if d.isdigit()]
@@ -82,5 +82,6 @@ def _state(task: Path) -> str:
 
 def source_of(path: str, mount: str) -> str:
     """First folder under the mount = the source server in a union (BDFlix4)."""
-    rel = path[len(mount.rstrip("/")) + 1:] if mount and path.startswith(mount.rstrip("/") + "/") else path
+    mount = str(mount or "").rstrip("/")
+    rel = path[len(mount) + 1:] if mount and path.startswith(mount + "/") else path
     return rel.split("/", 1)[0] or "?"

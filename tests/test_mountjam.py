@@ -249,7 +249,8 @@ def _hung_engine(monkeypatch, viewers=0):
     monkeypatch.setattr(E.os, "name", "posix")
     monkeypatch.setattr(plexhealth, "sessions", lambda: viewers)
     monkeypatch.setattr(rclone.RcloneManager, "stopped_by_user", staticmethod(lambda: False))
-    monkeypatch.setattr(rclone, "current_mount", lambda: "/srv/media-mount")
+    from pathlib import PurePosixPath
+    monkeypatch.setattr(rclone, "current_mount", lambda: PurePosixPath("/srv/media-mount"))   # a Path, as live
     return E, e, resets, killed
 
 
@@ -298,6 +299,7 @@ def test_blocked_readers_reads_proc(tmp_path):
     except OSError:
         import pytest
         pytest.skip("no symlinks here")
-    rows = stuckproc.blocked_readers("/srv/media-mount", proc=str(tmp_path / "proc"))
+    from pathlib import PurePosixPath
+    rows = stuckproc.blocked_readers(PurePosixPath("/srv/media-mount"), proc=str(tmp_path / "proc"))
     assert rows == [{"pid": 42, "comm": "Plex Media Scan", "file": F, "rchar": 123}]
     assert stuckproc.source_of(F, "/srv/media-mount") == "BDFlix4"

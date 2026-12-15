@@ -262,7 +262,7 @@ class Engine:
         h["next"] = now + HUNG_CHECK_S
         if self._busy or RcloneManager.stopped_by_user() or not bool(load().get("auto_heal", True)):
             return
-        mount = current_mount() or ""
+        mount = str(current_mount() or "")
         rows = (scan or stuckproc.blocked_readers)(mount)
         seen, alive = h["seen"], {}
         for r in rows:
