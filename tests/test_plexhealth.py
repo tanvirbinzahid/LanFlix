@@ -216,13 +216,57 @@ def test_refresh_resumed_after_restart_then_finishes(sandbox, monkeypatch):
     assert not issued and ph.refresh_marker()["quiet_since"] is None
     e._plex_back = True                                       # Plex came back after a restart
     e._refresh_resume([], ST)
-    assert issued == [(("1", "9"), True)] and ph.refresh_marker()["resumes"] == 1
+    assert issued == [(("1",), True)] and ph.refresh_marker()["resumes"] == 1   # current library only
     assert any("resumed" in x for x in ev)
     m = ph.refresh_marker()
-    m["quiet_since"] = time.time() - 1000                     # quiet > 15 min
+    m["quiet_since"] = time.time() - 1000                     # quiet > 15 min: library 1 done
     ph.save_refresh_marker(m)
     e._refresh_resume([], ST)
-    assert ph.refresh_marker() is None and any("finished" in x for x in ev)
+    m = ph.refresh_marker()
+    assert issued[-1] == (("9",), True) and m["sections"] == ["9"] and m["done"] == ["1"]
+    assert "library 1 done - now library 9" in ev[-1]
+    m["quiet_since"] = time.time() - 1000                     # library 9 done too
+    ph.save_refresh_marker(m)
+    e._refresh_resume([], ST)
+    assert ph.refresh_marker() is None and "finished" in ev[-1]
+
+
+def test_quiet_after_a_late_confirmed_pause_is_not_finished(sandbox, monkeypatch):
+    # 2026-12-15 15:27: the cancel "timed out" but Plex did stop; 16 min of quiet then
+    # read as "finished" and the artwork download was dropped for good
+    issued = []
+    monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append(tuple(secs)) or
+                        {"ok": True, "sections": secs, "msg": "ok"})
+    monkeypatch.setattr(eng_mod, "_plex_started_after", lambda t: False)
+    e, ev, _ = make_engine()
+    t0 = time.time()
+    ph.save_refresh_marker({"sections": ["1", "9"], "requested": t0 - 100, "issued": t0 - 100,
+                            "quiet_since": time.time() - 1000, "resumes": 0, "cancel_tried": t0})
+    e._refresh_resume([], ST)
+    m = ph.refresh_marker()
+    assert m and m["paused"] is True and m["sections"] == ["1", "9"] and not issued
+    assert "confirmed late" in ev[-1]
+
+
+def test_cancel_attempt_is_remembered_even_when_it_times_out(sandbox, monkeypatch):
+    _guard_env(monkeypatch, hour=21)
+    monkeypatch.setattr(ph, "cancel_refresh", lambda: {"ok": False, "msg": "cancel refused: timed out"})
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time() - 50, "issued": time.time() - 50,
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    e._on_perf(_perf(blocked=0, sessions=1), ST, 1000)
+    m = ph.refresh_marker()
+    assert not m.get("paused") and m["cancel_tried"] >= m["issued"]
+
+
+def test_start_refreshes_one_library_at_a_time(sandbox, monkeypatch):
+    issued = []
+    monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append((tuple(secs), force)) or
+                        {"ok": secs != ["7"], "sections": [] if secs == ["7"] else secs, "msg": "ok"})
+    r = ph.start_metadata_refresh(["7", "16", "1"], {"16": "Dhallywood"})
+    m = ph.refresh_marker()
+    assert issued == [(("7",), True), (("16",), True)]       # 7 unreachable -> skipped
+    assert m["sections"] == ["16", "1"] and m["done"] == [] and "first: Dhallywood" in r["msg"]
 
 
 def test_refresh_not_resumed_while_mount_down(sandbox, monkeypatch):
@@ -341,7 +385,7 @@ def test_blocked_writes_pause_the_refresh_until_quiet_hours(sandbox, monkeypatch
     m["hold_until"] = time.time() - 1                          # the 30 min hold has passed
     ph.save_refresh_marker(m)
     e._on_perf(_perf(sessions=0, acts_xml="<MediaContainer/>"), ST, 1400)   # 3 am, nobody
-    assert calls == [("refresh", ("1", "9"), True)]
+    assert calls == [("refresh", ("1",), True)]                # the current library only
     m = ph.refresh_marker()
     assert m and not m["paused"] and "continued the paused" in ev[-1]
 

@@ -299,12 +299,14 @@ def plex(a) -> int:
                 print(c(f"  paused: continues {config.load().get('plex_heavy_hours', '1-7')}h when nobody "
                         "is watching (lanflix settings set plex_heavy_hours any|0-6|1-7|...)", "dim"))
             return result(r)
-        keys = a.args or [lb["key"] for lb in PlexManager.libraries(refresh=True)]
+        libs = PlexManager.libraries(refresh=True)
+        names = {str(lb["key"]): lb.get("title") or str(lb["key"]) for lb in libs}
+        keys = a.args or [lb["key"] for lb in libs]
         if not keys:
             out(BAD, "no libraries (Plex not reachable?)")
             return 1
         if a.metadata:
-            r = ph.start_metadata_refresh([str(k) for k in keys])
+            r = ph.start_metadata_refresh([str(k) for k in keys], names)
             if r["sections"]:
                 print(c("  remembered: if Plex restarts before it finishes, `lanflix watch` starts it again",
                         "dim"))

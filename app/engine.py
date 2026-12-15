@@ -625,6 +625,9 @@ class Engine:
         self._guard_next = now + WRITE_GUARD_COOLDOWN_S
         busy = ph.summarize(acts)
         r = ph.cancel_refresh()
+        if m:
+            m["cancel_tried"] = time.time()   # a timed-out cancel often still lands
+            ph.save_refresh_marker(m)
         if not r.get("ok"):
             # Plex was too busy to answer the cancel (05:05 on 2026-12-11: the
             # download then ran on through the film). Don't record a pause that
@@ -676,25 +679,46 @@ class Engine:
             self._plex_back = False
             if (watching == 0 and st["mount"]["healthy"] and heavy
                     and wall >= float(m.get("hold_until", 0))):
-                r = ph.issue_refresh([str(k) for k in m.get("sections", [])], force=True)
+                cur = str(m.get("sections", ["?"])[0])
+                r = ph.issue_refresh([cur], force=True)
                 m.update(paused=False, issued=wall, quiet_since=None, hold_until=0)
-                self.event(f"Nobody watching - continued the paused metadata/artwork refresh ({r['msg']})")
+                self.event(f"Nobody watching - continued the paused metadata/artwork refresh with "
+                           f"{ph.library_name(m, cur)} ({_left(m)}; {r['msg']})")
             ph.save_refresh_marker(m)
             return
         restarted = self._plex_back or _plex_started_after(float(m.get("issued", 0)))
         if restarted and st["mount"]["healthy"]:
-            r = ph.issue_refresh([str(k) for k in m.get("sections", [])], force=True)
+            cur = str(m.get("sections", ["?"])[0])
+            r = ph.issue_refresh([cur], force=True)
             m.update(issued=wall, quiet_since=None, resumes=int(m.get("resumes", 0)) + 1)
             self._plex_back = False
-            self.event(f"Plex restarted - resumed the metadata/artwork refresh ({r['msg']})")
+            self.event(f"Plex restarted - resumed the metadata/artwork refresh with "
+                       f"{ph.library_name(m, cur)} ({_left(m)}; {r['msg']})")
         elif ph.metadata_active(acts):
             m["quiet_since"] = None
         else:
             m["quiet_since"] = m.get("quiet_since") or wall
             if wall - float(m["quiet_since"]) >= REFRESH_DONE_QUIET_S:
-                ph.save_refresh_marker(None)
-                self.event("Metadata/artwork refresh finished")
-                return
+                cur = str(m.get("sections", ["?"])[0])
+                if float(m.get("cancel_tried", 0)) >= float(m.get("issued", 0)):
+                    # a pause Plex answered too slowly to confirm did go through (00:19 and
+                    # 15:27 on 2026-12-15): quiet means paused, not finished
+                    m.update(paused=True, quiet_since=None, hold_until=0)
+                    self.event(f"Metadata/artwork refresh of {ph.library_name(m, cur)} was stopped by a "
+                               "pause Plex confirmed late - it continues when nobody is watching")
+                else:
+                    secs = [str(k) for k in m.get("sections", [])][1:]
+                    m["done"] = list(m.get("done", [])) + [cur]
+                    m["sections"] = secs
+                    if not secs:
+                        ph.save_refresh_marker(None)
+                        self.event(f"Metadata/artwork refresh finished ({ph.library_name(m, cur)} was the "
+                                   f"last of {len(m['done'])} libraries)")
+                        return
+                    r = ph.issue_refresh([secs[0]], force=True)
+                    m.update(issued=wall, quiet_since=None)
+                    self.event(f"Metadata/artwork refresh: {ph.library_name(m, cur)} done - now "
+                               f"{ph.library_name(m, secs[0])} ({_left(m)}; {r['msg']})")
         ph.save_refresh_marker(m)
 
     def _drain_queue(self, acts: list, watching: int | None, heavy: bool) -> None:
@@ -805,6 +829,11 @@ class Engine:
     @property
     def busy(self) -> bool:
         return self._busy
+
+
+def _left(m: dict) -> str:
+    n = len(m.get("sections", []))
+    return f"{n} librar{'y' if n == 1 else 'ies'} left"
 
 
 def _plex_started_after(t: float) -> bool:

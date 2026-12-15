@@ -121,11 +121,13 @@ def test_failed_cancel_is_retried_and_not_recorded_as_paused(monkeypatch):
     res = {"blocked": 0, "sessions": 1}
     now = 5000.0
     e._write_guard(res, [{}], now)
-    assert saved == [] and "retrying every minute" in events[-1]
+    # not recorded as paused - only that a cancel was tried (it may still land late)
+    assert not any(s.get("paused") for s in saved) and saved[-1].get("cancel_tried")
+    assert "retrying every minute" in events[-1]
     e._write_guard(res, [{}], now + 1)                  # inside the retry gap: nothing
     assert len(answers) == 2
     e._write_guard(res, [{}], now + eng.CANCEL_RETRY_S + 1)
-    assert saved == [] and len(events) == 1             # 2nd failure is not repeated
+    assert not any(s.get("paused") for s in saved) and len(events) == 1   # 2nd failure not repeated
     e._write_guard(res, [{}], now + 2 * eng.CANCEL_RETRY_S + 2)
     assert saved and saved[-1]["paused"] is True
     assert any("after 3 tries" in x for x in events)

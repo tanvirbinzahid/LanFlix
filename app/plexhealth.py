@@ -477,15 +477,32 @@ def issue_refresh(sections: list[str], force: bool) -> dict:
             "msg": f"refresh{' (all metadata)' if force else ''} started for {len(ok)}/{len(sections)} libraries"}
 
 
-def start_metadata_refresh(sections: list[str]) -> dict:
-    """Refresh all metadata (re-fetch artwork) and remember it, so the engine
-    re-issues it if Plex restarts before it finishes."""
-    r = issue_refresh(sections, force=True)
-    if r["sections"]:
-        now = time.time()
-        save_refresh_marker({"sections": r["sections"], "requested": now,
-                             "issued": now, "quiet_since": None, "resumes": 0})
-    return r
+def start_metadata_refresh(sections: list[str], names: dict | None = None) -> dict:
+    """Refresh all metadata (re-fetch artwork) ONE LIBRARY AT A TIME and remember
+    it, so the engine re-issues it if Plex restarts before it finishes.
+
+    One at a time because a pause (someone watching, busy database) cancels the
+    work and Plex can't resume it: re-issuing all libraries restarted the first
+    ones every time and the last ones were never reached (2026-12-15). Now a
+    pause only repeats the current library; marker["sections"][0] is the one
+    running, the rest wait, finished ones move to marker["done"]."""
+    todo = [str(k) for k in sections]
+    while todo:
+        r = issue_refresh([todo[0]], force=True)
+        if r["sections"]:
+            now = time.time()
+            save_refresh_marker({"sections": todo, "done": [], "names": names or {},
+                                 "requested": now, "issued": now, "quiet_since": None,
+                                 "resumes": 0})
+            r["msg"] = (f"refresh (all metadata) started for {len(todo)} libraries, one at a time"
+                        f" (first: {library_name({'names': names or {}}, todo[0])})")
+            return r
+        todo.pop(0)                         # library gone/unreachable: try the next
+    return {"ok": False, "sections": [], "msg": "refresh could not be started for any library"}
+
+
+def library_name(m: dict, key: str) -> str:
+    return (m.get("names") or {}).get(str(key)) or f"library {key}"
 
 
 # ── system pressure (Linux) ──────────────────────────────────────────────
