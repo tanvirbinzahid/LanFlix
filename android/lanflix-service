@@ -75,7 +75,9 @@ fi
 # Optional: Plex's ARTWORK (tens of GB) on an ext4 SD card, see lanflix-art.
 # ~/.lanflix-android.conf:  PLEX_ART_DISK=lanflix-sd  PLEX_ART=/data/lanflix-sd/plex-art
 # A missing card only means blank posters - Plex starts anyway.
-if [ -n "${PLEX_ART_DISK:-}" ]; then
+# Only when starting: re-binding the folders under a running Plex (e.g. on every
+# `status`) is pointless churn.
+if [ -n "${PLEX_ART_DISK:-}" ] && { [ "$ACTION" = start ] || [ "$ACTION" = restart ]; }; then
   $SU -c "LANFLIX_DISK_IMG='${PLEX_ART_IMG:-}' sh '$HOME/lanflix-art' '$ROOTFS' '$PLEX_ART_DISK' '${PLEX_ART:-/data/lanflix-sd/plex-art}'" >&2
 fi
 # The phone's own storage (Download, Movies, …) appears READ-ONLY at /mnt/phone,
