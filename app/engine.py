@@ -611,7 +611,7 @@ class Engine:
         if blocked:
             why = (f"Plex could not save ({blocked}x 'busy database' in its log) - starting "
                    "playback and saving watch progress fail meanwhile")
-        elif watching and refreshing:
+        elif watching and refreshing and not _refresh_while_watching():
             why = f"{watching} watching while the metadata/artwork refresh runs"
         else:
             return
@@ -677,12 +677,13 @@ class Engine:
             self._drain_queue(acts, watching, heavy)
             # wait for the quiet hours and an empty house; a restart changes nothing
             self._plex_back = False
-            if (watching == 0 and st["mount"]["healthy"] and heavy
+            free = watching == 0 or (_refresh_while_watching() and watching is not None)
+            if (free and st["mount"]["healthy"] and heavy
                     and wall >= float(m.get("hold_until", 0))):
                 cur = str(m.get("sections", ["?"])[0])
                 r = ph.issue_refresh([cur], force=True)
                 m.update(paused=False, issued=wall, quiet_since=None, hold_until=0)
-                self.event(f"Nobody watching - continued the paused metadata/artwork refresh with "
+                self.event(f"{'Nobody watching' if not watching else 'Pause over'} - continued the paused metadata/artwork refresh with "
                            f"{ph.library_name(m, cur)} ({_left(m)}; {r['msg']})")
             ph.save_refresh_marker(m)
             return
@@ -829,6 +830,10 @@ class Engine:
     @property
     def busy(self) -> bool:
         return self._busy
+
+
+def _refresh_while_watching() -> bool:
+    return str(load().get("refresh_while_watching", "on")) != "off"
 
 
 def _left(m: dict) -> str:

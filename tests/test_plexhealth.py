@@ -250,6 +250,7 @@ def test_quiet_after_a_late_confirmed_pause_is_not_finished(sandbox, monkeypatch
 
 def test_cancel_attempt_is_remembered_even_when_it_times_out(sandbox, monkeypatch):
     _guard_env(monkeypatch, hour=21)
+    monkeypatch.setattr(eng_mod, "_refresh_while_watching", lambda: False)
     monkeypatch.setattr(ph, "cancel_refresh", lambda: {"ok": False, "msg": "cancel refused: timed out"})
     ph.save_refresh_marker({"sections": ["1"], "requested": time.time() - 50, "issued": time.time() - 50,
                             "quiet_since": None, "resumes": 0})
@@ -417,6 +418,7 @@ def test_pause_while_someone_watches_keeps_the_long_hold(sandbox, monkeypatch):
 
 def test_someone_watching_pauses_a_running_refresh_before_it_fails(sandbox, monkeypatch):
     calls = _guard_env(monkeypatch, hour=21)
+    monkeypatch.setattr(eng_mod, "_refresh_while_watching", lambda: False)   # setting "off"
     ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
                             "quiet_since": None, "resumes": 0})
     e, ev, _ = make_engine()
@@ -615,3 +617,41 @@ def test_stuck_action_is_released_and_reported(sandbox, monkeypatch):
     assert not e.busy and "no result after 10 min - stuck" in ev[-1]
     assert e.run_action("other", lambda: {"ok": True, "msg": "x"})   # healing can act again
     gate.set()
+
+
+def test_refresh_keeps_running_while_watching_by_default(sandbox, monkeypatch):
+    # 2026-12-15: the user chose "keep downloading while watching; pause only if the
+    # database actually gets stuck"
+    calls = _guard_env(monkeypatch, hour=21)
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    e._on_perf(_perf(blocked=0, sessions=1), ST, 1000)
+    assert calls == [] and not ph.refresh_marker().get("paused")
+    e._guard_next = 0
+    e._on_perf(_perf(blocked=1, sessions=1), ST, 1100)               # database stuck: pause
+    assert calls == ["cancel"] and ph.refresh_marker()["paused"] is True
+
+
+def test_paused_refresh_continues_while_watching_after_the_hold(sandbox, monkeypatch):
+    issued = []
+    monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append(tuple(secs)) or
+                        {"ok": True, "sections": secs, "msg": "ok"})
+    monkeypatch.setattr(ph, "in_heavy_hours", lambda h, hr: True)
+    e, ev, _ = make_engine()
+    ph.save_refresh_marker({"sections": ["1", "9"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0, "paused": True,
+                            "hold_until": time.time() + 600})
+    e._refresh_resume([], ST, 1)
+    assert issued == []                                              # still inside the hold
+    m = ph.refresh_marker()
+    m["hold_until"] = 0
+    ph.save_refresh_marker(m)
+    e._refresh_resume([], ST, 1)
+    assert issued == [("1",)] and not ph.refresh_marker()["paused"] and "Pause over" in ev[-1]
+    monkeypatch.setattr(eng_mod, "_refresh_while_watching", lambda: False)
+    m = ph.refresh_marker()
+    m.update(paused=True, hold_until=0)
+    ph.save_refresh_marker(m)
+    e._refresh_resume([], ST, 1)
+    assert issued == [("1",)]                                        # "off": waits for an empty house

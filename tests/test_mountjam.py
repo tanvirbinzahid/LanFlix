@@ -118,6 +118,7 @@ def test_failed_cancel_is_retried_and_not_recorded_as_paused(monkeypatch):
                {"ok": False, "msg": "cancel refused: Connection error: timed out"},
                {"ok": True, "msg": "cancelled"}]
     monkeypatch.setattr(ph, "cancel_refresh", lambda: answers.pop(0))
+    monkeypatch.setattr(eng, "_refresh_while_watching", lambda: False)
     res = {"blocked": 0, "sessions": 1}
     now = 5000.0
     e._write_guard(res, [{}], now)

@@ -96,6 +96,10 @@ DEFAULTS: dict = {
     # playback is a write ("An error occurred loading items to play").
     # "any" = as soon as nobody is watching.
     "plex_heavy_hours": "1-7",
+    # "on" = the artwork/metadata refresh keeps running while someone watches and
+    # is paused only when Plex's database actually gets stuck ('busy database');
+    # "off" = pause it whenever anyone watches (safest for playback, slowest).
+    "refresh_while_watching": "on",
     # Scheduled restart (see schedule.py): "off", "daily 06:00",
     # "weekly sun,wed 04:30" (several times: "daily 06:00,18:00").
     "restart_schedule": "off",
@@ -147,6 +151,7 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "io_timeout": {"30s", "60s", "2m", "5m"},
     "conn_timeout": {"10s", "15s", "30s", "60s"},
     "plex_heavy_hours": {"0-6", "1-7", "2-8", "3-9", "23-7", "any"},
+    "refresh_while_watching": {"on", "off"},
     "restart_what": {"all", "plex", "mount"},
     "restart_wait": {"0", "30", "60", "120", "240"},
 }
