@@ -219,11 +219,23 @@ PLEX_DATA=/data/lanflix-plexdata              # settings etc. (internal)
 PLEX_DB=/data/lanflix-plexdb                  # database (internal)
 PLEX_ART_DISK=lanflix-sd                      # ext4 label of the card
 PLEX_ART=/data/lanflix-sd/plex-art            # artwork folders on it
+PLEX_ART_IMG=/mnt/media_rw/*/lanflix/plex.img # optional: the ext4 disk is a FILE on an exFAT card
 ```
 
+**The card can stay exFAT** (normal Android storage): put a 100 GB ext4 image
+file on it (`dd if=/dev/zero of=/mnt/media_rw/<id>/lanflix/plex.img bs=4M
+count=25600`, then `mke2fs -t ext4 -L lanflix-sd -m 0 -F` on the file) and set
+`PLEX_ART_IMG`. `lanflix-disk` attaches it with `losetup` (waiting up to 90 s
+for Android to mount the card after boot). Plex needs ext4 here: its artwork
+folders use Linux permissions and symlinks, which exFAT doesn't have.
+
+All mounts are made in Android's global mount namespace (`su -M`). Plex, rclone
+and the watcher run there when the boot guard starts them; mounts made from an
+SSH or Termux shell would otherwise be invisible to an already-running Plex.
+
 `~/lanflix-art` (called by `~/lanflix-service` and `~/lanflix`) mounts the card
-(`lanflix-disk`, `e2fsck -y`, `errors=remount-ro`) and binds `Metadata/` and
-`Cache/` from it. Card missing or damaged: Plex starts anyway without posters,
+(`lanflix-disk`, `e2fsck -y`, `errors=remount-ro`) and binds `Metadata/`,
+`Cache/` and `Media/` from it. Card missing or damaged: Plex starts anyway without posters,
 and the artwork folders become an empty READ-ONLY folder so artwork can't fill
 internal storage. It can also be run while Plex is running.
 
