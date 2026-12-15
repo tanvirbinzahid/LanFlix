@@ -60,7 +60,9 @@ fi
 # first time: bring what is already on internal storage (Media is small and
 # slow to rebuild; Metadata/PhotoTranscoder re-download anyway)
 if [ $ok = 1 ] && ! bound "$PMS/Media" && [ -z "$(ls -A "$DIR/Media" 2>/dev/null)" ] && [ -n "$(ls -A "$PMS/Media" 2>/dev/null)" ]; then
-  cp -a "$PMS/Media/." "$DIR/Media/" && echo "copied Media ($(du -sm "$DIR/Media" | cut -f1) MB) to the card" || ok=0
+  # exFAT can't store Linux owners: copy contents only there
+  if [ "$LABEL" = android ]; then CP="cp -r"; else CP="cp -a"; fi
+  $CP "$PMS/Media/." "$DIR/Media/" && echo "copied Media ($(du -sm "$DIR/Media" | cut -f1) MB) to the card" || ok=0
 fi
 # an older layout bound all of Cache - give Cache back to internal storage
 release "$PMS/Cache"
