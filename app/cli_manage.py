@@ -593,13 +593,17 @@ def _plex_tune(apply: bool) -> int:
     print(c(f"\n  libraries on the media mount: {'yes' if on_mount else 'no'}   "
             f"auto-tuning by the watcher: {'on' if s.get('plex_tuning', True) else 'off'} "
             "(lanflix settings set plex_tuning false|true; plex_scan_interval 6h|12h|24h)", "dim"))
+    mine = ph._tune_state()["user"]
+    if mine:
+        print(c("  kept as you set them in Plex (the watcher won't change these; --apply takes them back): "
+                + ", ".join(f"{k}={v}" for k, v in mine.items()), "dim"))
     if not plan:
         out(OK, "Plex is already tuned for a network library")
         return 0
     if not apply:
         print(c("  apply now:  lanflix plex tune --apply", "accent"))
         return 0
-    return result(ph.apply_tuning(targets))
+    return result(ph.apply_tuning(targets, respect_user=False))
 
 
 # ── settings (Settings page) ────────────────────────────────────────────

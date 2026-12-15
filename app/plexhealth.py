@@ -21,6 +21,7 @@ from .config import DATA_DIR
 
 STOP_MARKER = DATA_DIR / "plex.user-stopped"
 REFRESH_MARKER = DATA_DIR / "plex-refresh.json"
+TUNE_STATE = DATA_DIR / "plex-tuning.json"   # {"set": what LANflix wrote, "user": what the user chose}
 
 # Latency classes for a cheap database-backed request (/library/sections).
 FAST_MS = 1500
@@ -415,28 +416,82 @@ def tuning_plan(current: dict[str, dict], targets: dict[str, str]) -> dict[str, 
     return plan
 
 
-def apply_tuning(targets: dict[str, str]) -> dict:
+def _tune_state() -> dict:
+    try:
+        d = json.loads(TUNE_STATE.read_text(encoding="utf-8"))
+        return {"set": dict(d.get("set") or {}), "user": dict(d.get("user") or {})}
+    except (OSError, ValueError, AttributeError):
+        return {"set": {}, "user": {}}
+
+
+def _save_tune_state(d: dict) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = TUNE_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, TUNE_STATE)
+    except OSError:
+        pass
+
+
+def user_owned(cur: dict[str, dict], targets: dict[str, str], state: dict) -> dict[str, str]:
+    """Settings the user changed in Plex after LANflix tuned them: the value
+    differs from what LANflix wrote. Those are the user's from then on - the
+    watcher never writes them again (2026-12-15: it put the scan interval the
+    user had set to 1 h back to 12 h). Returns the NEW ones {id: user value}."""
+    new = {}
+    for k in targets:
+        now = (cur.get(k) or {}).get("value")
+        wrote = state["set"].get(k)
+        if now is None or k in state["user"]:
+            continue
+        if wrote is not None and str(now) != str(wrote):
+            new[k] = str(now)
+    return new
+
+
+def apply_tuning(targets: dict[str, str], respect_user: bool = True) -> dict:
     """Write the differing tuning settings, read them back. Never touches
-    anything outside tuning_targets()."""
+    anything outside tuning_targets(), and (respect_user) never a setting the
+    user changed in Plex after LANflix tuned it. `lanflix plex tune --apply`
+    passes respect_user=False: an explicit request takes the settings back."""
     import urllib.parse
 
     from .plexm import _request
     cur = read_prefs(set(targets))
     if not cur:
         return {"ok": False, "msg": "could not read Plex preferences", "changed": {}}
+    state = _tune_state()
+    kept = {}
+    if respect_user:
+        kept = user_owned(cur, targets, state)
+        state["user"].update(kept)
+        targets = {k: v for k, v in targets.items() if k not in state["user"]}
+    else:
+        for k in targets:
+            state["user"].pop(k, None)
+    for k, v in targets.items():                 # already at the tuned value: ours
+        if str((cur.get(k) or {}).get("value")) == v:
+            state["set"][k] = v
     plan = tuning_plan(cur, targets)
+    note = ("; kept your own Plex setting" + ("s " if len(kept) > 1 else " ")
+            + ", ".join(f"{k}={v}" for k, v in kept.items())) if kept else ""
     if not plan:
-        return {"ok": True, "msg": "already tuned", "changed": {}}
+        _save_tune_state(state)
+        return {"ok": True, "msg": "already tuned" + note, "changed": {}, "kept": kept}
     r = _request("/:/prefs?" + urllib.parse.urlencode(plan), method="PUT")
     if not r or r.get("status") != 200:
         return {"ok": False, "msg": f"Plex refused: {(r or {}).get('error', '?')}", "changed": {}}
     after = read_prefs(set(plan))
     done = {k: f"{cur[k]['value']} -> {v}" for k, v in plan.items()
             if str((after.get(k) or {}).get("value")) == v}
+    for k in done:
+        state["set"][k] = plan[k]
+    _save_tune_state(state)
     missed = sorted(set(plan) - set(done))
-    return {"ok": not missed, "changed": done,
+    return {"ok": not missed, "changed": done, "kept": kept,
             "msg": ("tuned: " + ", ".join(f"{k} {v}" for k, v in done.items())
-                    + (f"; NOT applied: {', '.join(missed)}" if missed else ""))}
+                    + (f"; NOT applied: {', '.join(missed)}" if missed else "") + note)}
 
 
 def libraries_on_mount() -> bool:

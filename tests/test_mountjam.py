@@ -234,3 +234,70 @@ def test_stuck_reads_ignores_short_bursts_and_the_big_jam(monkeypatch):
     monkeypatch.setattr(E, "load", lambda refresh=False: dict(config.DEFAULTS))
     e._stuck_reads(st(150), now=20000.0 + E.STUCK_HEAL_S + 2)
     assert resets == ["remount_stuck"]
+
+
+# ── a few reads hung for minutes (2026-12-15, BDFlix4 down) ───────────────
+def _hung_engine(monkeypatch, viewers=0):
+    from app import engine as E
+    from app import plexhealth, rclone
+    e = E.Engine.__new__(E.Engine)
+    e._hung = {"seen": {}, "next": 0.0, "noted": set()}
+    e._busy = False
+    e.events, resets, killed = [], [], []
+    e.event = e.events.append
+    e._reset_mount = resets.append
+    monkeypatch.setattr(E.os, "name", "posix")
+    monkeypatch.setattr(plexhealth, "sessions", lambda: viewers)
+    monkeypatch.setattr(rclone.RcloneManager, "stopped_by_user", staticmethod(lambda: False))
+    monkeypatch.setattr(rclone, "current_mount", lambda: "/srv/media-mount")
+    return E, e, resets, killed
+
+
+F = "/srv/media-mount/BDFlix4/Dhallywood (Bangladeshi)/2026/Annapurna (2025)/Annapurna (2025) 720p.mp4"
+
+
+def test_hung_matcher_is_killed_after_10_min_even_while_watching(monkeypatch):
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=1)
+    rows = [{"pid": 15498, "comm": "Plex Media Scan", "file": F, "rchar": 5000}]
+    for t in range(0, int(E.HUNG_READ_S) + 1, int(E.HUNG_CHECK_S)):
+        e._hung_readers({}, now=float(t), scan=lambda m: rows, kill=killed.append)
+    assert killed == [15498] and not resets
+    assert "BDFlix4" in e.events[-1] and "stopped them" in e.events[-1]
+
+
+def test_slow_but_moving_read_is_left_alone(monkeypatch):
+    E, e, resets, killed = _hung_engine(monkeypatch)
+    for i, t in enumerate(range(0, int(E.HUNG_READ_S) * 2, int(E.HUNG_CHECK_S))):
+        rows = [{"pid": 7, "comm": "Plex Media Scan", "file": F, "rchar": 1000 + i}]   # moves
+        e._hung_readers({}, now=float(t), scan=lambda m, r=rows: r, kill=killed.append)
+    assert not killed and not resets and not e.events
+
+
+def test_hung_plex_server_read_resets_mount_only_when_nobody_watches(monkeypatch):
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=1)
+    rows = [{"pid": 10235, "comm": "Plex Media Serv", "file": F, "rchar": 9}]
+    for t in range(0, int(E.HUNG_READ_S) + 3 * int(E.HUNG_CHECK_S), int(E.HUNG_CHECK_S)):
+        e._hung_readers({}, now=float(t), scan=lambda m: rows, kill=killed.append)
+    assert not killed and not resets and len(e.events) == 1 and "waits" in e.events[0]
+    from app import plexhealth
+    monkeypatch.setattr(plexhealth, "sessions", lambda: 0)
+    e._hung_readers({}, now=E.HUNG_READ_S + 10 * E.HUNG_CHECK_S, scan=lambda m: rows, kill=killed.append)
+    assert resets == ["remount_hung"] and not killed
+
+
+def test_blocked_readers_reads_proc(tmp_path):
+    from app import stuckproc
+    p = tmp_path / "proc" / "42"
+    (p / "task" / "42").mkdir(parents=True)
+    (p / "fd").mkdir()
+    (p / "comm").write_text("Plex Media Scan\n")
+    (p / "task" / "42" / "status").write_text("Name: x\nState:\tD (disk sleep)\n")
+    (p / "io").write_text("rchar: 123\nwchar: 0\n")
+    try:
+        (p / "fd" / "5").symlink_to(F)
+    except OSError:
+        import pytest
+        pytest.skip("no symlinks here")
+    rows = stuckproc.blocked_readers("/srv/media-mount", proc=str(tmp_path / "proc"))
+    assert rows == [{"pid": 42, "comm": "Plex Media Scan", "file": F, "rchar": 123}]
+    assert stuckproc.source_of(F, "/srv/media-mount") == "BDFlix4"

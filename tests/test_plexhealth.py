@@ -655,3 +655,33 @@ def test_paused_refresh_continues_while_watching_after_the_hold(sandbox, monkeyp
     ph.save_refresh_marker(m)
     e._refresh_resume([], ST, 1)
     assert issued == [("1",)]                                        # "off": waits for an empty house
+
+
+def test_tuning_keeps_a_setting_the_user_changed_in_plex(sandbox, monkeypatch):
+    # 2026-12-15 23:47: the user set the scan interval to 1 h in Plex; the watcher put it back to 12 h
+    prefs = {"ScheduledLibraryUpdateInterval": "43200", "ScannerLowPriority": "1"}
+    puts = []
+    monkeypatch.setattr(ph, "read_prefs", lambda ids: {k: {"value": v, "enum": []}
+                                                       for k, v in prefs.items() if k in ids})
+
+    def put(path, method="GET"):
+        import urllib.parse
+        q = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
+        puts.append(q)
+        prefs.update(q)
+        return {"status": 200}
+    import app.plexm as plexm
+    monkeypatch.setattr(plexm, "_request", put)
+    targets = {"ScheduledLibraryUpdateInterval": "43200", "ScannerLowPriority": "1"}
+    assert ph.apply_tuning(targets)["msg"].startswith("already tuned")   # remembers what is ours
+    prefs["ScheduledLibraryUpdateInterval"] = "3600"                     # the user changes it in Plex
+    r = ph.apply_tuning(targets)
+    assert not puts and r["kept"] == {"ScheduledLibraryUpdateInterval": "3600"}
+    assert "kept your own Plex setting" in r["msg"]
+    r = ph.apply_tuning(targets)                                         # and keeps doing so, quietly
+    assert not puts and not r.get("kept") and prefs["ScheduledLibraryUpdateInterval"] == "3600"
+    prefs["ScannerLowPriority"] = "0"                                    # a setting LANflix never saw
+    r = ph.apply_tuning(targets)                                         # changed: also the user's
+    assert not puts and r["kept"] == {"ScannerLowPriority": "0"}
+    r = ph.apply_tuning(targets, respect_user=False)                     # `plex tune --apply`
+    assert puts and prefs == {"ScheduledLibraryUpdateInterval": "43200", "ScannerLowPriority": "1"}

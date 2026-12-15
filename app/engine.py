@@ -87,6 +87,9 @@ STUCK_WAITING = int(os.environ.get("LANFLIX_STUCK_WAITING", "100") or 100)
 STUCK_HEAL_S = (300.0) * _S
 STUCK_CHECK_S = (60.0) * _S               # ask Plex for viewers at most this often
 STUCK_EVERY_S = (1800.0) * _S             # at most one such reset per 30 min
+HUNG_READ_S = (600.0) * _S                # one Plex process blocked on the mount, not a byte read
+                                          # for this long = hung (a dead source server)
+HUNG_CHECK_S = (60.0) * _S
 CANCEL_RETRY_S = (60.0) * _S              # a cancel Plex didn't answer is retried this soon
 FS_CHECK_S = (600.0) * _S                 # kernel log scan for disk/filesystem errors
 FS_NOTE_S = (3600.0) * _S                 # repeat a storage warning at most hourly
@@ -151,6 +154,7 @@ class Engine:
         self._fs = {"next": 0.0, "note": None, "seen": 0, "last": None}
         self._sched = {"next": 0.0, "waiting": None}
         self._stuck = {"since": None, "next": 0.0, "last": -1e18, "noted": False}
+        self._hung = {"seen": {}, "next": 0.0, "noted": set()}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -207,6 +211,7 @@ class Engine:
             self._perf_tick(st)
             self._scheduled_restart()
             self._stuck_reads(st)
+            self._hung_readers(st)
 
     def _stuck_reads(self, st: dict, now: float | None = None) -> None:
         """A smaller jam than JAM_WAITING: >= STUCK_WAITING reads unanswered
@@ -241,6 +246,72 @@ class Engine:
         self.event(f"Mount: {waiting:,} reads stuck for {mins} min - films may not start. Nobody "
                    "watching: resetting the mount")
         self._reset_mount("remount_stuck")
+
+    def _hung_readers(self, st: dict, now: float | None = None, scan=None, kill=None) -> None:
+        """A FEW reads hung for minutes (a dead source server) - _stuck_reads only
+        sees mass jams. Background helpers (scanner/matcher) are killed at once,
+        even while someone watches: they hold the database and the refresh, and
+        Plex retries those items later. Plex itself or a stream hung: reset the
+        mount when nobody watches (same rule as _stuck_reads)."""
+        from . import stuckproc
+        from .rclone import RcloneManager, current_mount
+        now = time.monotonic() if now is None else now
+        h = self._hung
+        if now < h["next"] or os.name == "nt":
+            return
+        h["next"] = now + HUNG_CHECK_S
+        if self._busy or RcloneManager.stopped_by_user() or not bool(load().get("auto_heal", True)):
+            return
+        mount = current_mount() or ""
+        rows = (scan or stuckproc.blocked_readers)(mount)
+        seen, alive = h["seen"], {}
+        for r in rows:
+            prev = seen.get(r["pid"])
+            if prev and prev[1] == r["rchar"] and prev[2] == r["file"]:
+                alive[r["pid"]] = prev                     # still not a byte further
+            else:
+                alive[r["pid"]] = (now, r["rchar"], r["file"])
+        h["seen"] = alive
+        hung = [r for r in rows if now - alive[r["pid"]][0] >= HUNG_READ_S]
+        if not hung:
+            h["noted"] &= set(alive)
+            return
+        kill = kill or (lambda pid: os.kill(pid, 9))
+        helpers = [r for r in hung if r["comm"] in stuckproc.KILLABLE]
+        others = [r for r in hung if r["comm"] not in stuckproc.KILLABLE]
+        if helpers:
+            mins = int(max(now - alive[r["pid"]][0] for r in helpers) / 60)
+            done = []
+            for r in helpers:
+                try:
+                    kill(r["pid"])
+                    done.append(r)
+                except OSError:
+                    pass
+                alive.pop(r["pid"], None)
+            if done:
+                srcs = sorted({stuckproc.source_of(r["file"], mount) for r in done})
+                self.event(f"Mount: {len(done)} Plex background job(s) hung {mins}+ min reading from "
+                           f"{', '.join(srcs)} (source not answering?) - stopped them; Plex retries "
+                           f"those items later. E.g. {os.path.basename(done[0]['file'])}")
+        if others:
+            from .plexhealth import sessions
+            n = sessions() or 0
+            key = tuple(sorted(r["pid"] for r in others))
+            srcs = sorted({stuckproc.source_of(r["file"], mount) for r in others})
+            if n:
+                if key not in h["noted"]:
+                    h["noted"].add(key)
+                    self.event(f"Mount: a Plex read from {', '.join(srcs)} hung for "
+                               f"{int(HUNG_READ_S / 60)}+ min - {n} watching, so the mount reset "
+                               "waits until they stop")
+                return
+            for r in others:
+                alive.pop(r["pid"], None)
+            h["noted"].discard(key)
+            self.event(f"Mount: a Plex read from {', '.join(srcs)} hung for {int(HUNG_READ_S / 60)}+ "
+                       "min. Nobody watching: resetting the mount")
+            self._reset_mount("remount_hung")
 
     def _reset_mount(self, name: str) -> None:
         """Release every read stuck on the mount and mount again (background)."""
@@ -520,7 +591,7 @@ class Engine:
         if res.get("fs") is not None:
             self._storage_check(res["fs"], now)
         t = res.get("tuned")
-        if t and (t.get("changed") or not t.get("ok")):
+        if t and (t.get("changed") or t.get("kept") or not t.get("ok")):
             self.event(f"Plex tuning for a network library: {t.get('msg')}"
                        + ("" if t.get("ok") else f" - retrying in {int(TUNE_RETRY_S / 60)} min"))
         if t and not t.get("ok"):
