@@ -68,7 +68,7 @@ fi
 release "$PMS/Cache"
 for d in $ART; do
   T="$PMS/$d"
-  mkdir -p "$T" && chown 999:999 "$T"
+  mkdir -p "$T" && chown 999:999 "$T" 2>/dev/null   # fails harmlessly if a card folder is already bound there
   release "$T"
   if [ $ok = 1 ]; then
     mount --bind "$DIR/$d" "$T" || ok=0
