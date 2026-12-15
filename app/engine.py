@@ -75,6 +75,9 @@ PRESSURE_NOTE_S = (1800.0) * _S
 WRITE_GUARD_COOLDOWN_S = (300.0) * _S     # between two cancels
 WRITE_NOTE_S = (1800.0) * _S              # repeat "writes blocked, nothing to pause"
 PAUSE_HOLD_S = (1800.0) * _S              # a pause for playback lasts at least this long
+BUSY_IDLE_HOLD_S = (300.0) * _S           # ...but only this long for a busy database with nobody
+                                          # watching: long enough for a failed play to be retried,
+                                          # short enough that the refresh isn't stuck at 2 min per 30
 ACTION_STUCK_S = (600.0) * _S             # an action running longer is released as stuck
 DRAIN_GRACE_S = (600.0) * _S              # queued metadata still running this long after a pause
 DRAIN_EVERY_S = (3600.0) * _S             # at most one queue-clearing restart per hour
@@ -636,8 +639,9 @@ class Engine:
             self.event(f"Background work paused after {self._cancel_fails + 1} tries")
         self._cancel_fails = 0
         if m:
+            hold = PAUSE_HOLD_S if watching else BUSY_IDLE_HOLD_S
             m.update(paused=True, quiet_since=None, pauses=int(m.get("pauses", 0)) + 1,
-                     hold_until=time.time() + PAUSE_HOLD_S)   # even at night: someone is watching
+                     hold_until=time.time() + hold)           # even at night: someone is watching
             ph.save_refresh_marker(m)
         hours = str(load().get("plex_heavy_hours", "1-7"))
         later = ("it continues when nobody is watching" if hours == "any"

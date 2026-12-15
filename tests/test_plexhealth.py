@@ -346,6 +346,31 @@ def test_blocked_writes_pause_the_refresh_until_quiet_hours(sandbox, monkeypatch
     assert m and not m["paused"] and "continued the paused" in ev[-1]
 
 
+def test_busy_database_with_nobody_watching_holds_the_pause_only_briefly(sandbox, monkeypatch):
+    # 2026-12-15 13:37: the refresh itself made the database busy, nobody watching, and a 30 min
+    # hold turned a day-long artwork download into 2 minutes of work per half hour.
+    calls = _guard_env(monkeypatch, hour=13)
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    t0 = time.time()
+    e._on_perf(_perf(blocked=1, sessions=0), ST, 1000)
+    m = ph.refresh_marker()
+    assert calls == ["cancel"] and m["paused"] is True
+    assert t0 + eng_mod.BUSY_IDLE_HOLD_S - 5 <= m["hold_until"] <= t0 + eng_mod.BUSY_IDLE_HOLD_S + 5
+
+
+def test_pause_while_someone_watches_keeps_the_long_hold(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=13)
+    ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
+                            "quiet_since": None, "resumes": 0})
+    e, ev, _ = make_engine()
+    t0 = time.time()
+    e._on_perf(_perf(blocked=1, sessions=1), ST, 1000)
+    m = ph.refresh_marker()
+    assert calls == ["cancel"] and m["hold_until"] >= t0 + eng_mod.PAUSE_HOLD_S - 5
+
+
 def test_someone_watching_pauses_a_running_refresh_before_it_fails(sandbox, monkeypatch):
     calls = _guard_env(monkeypatch, hour=21)
     ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
