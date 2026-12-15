@@ -222,7 +222,16 @@ PLEX_ART=/data/lanflix-sd/plex-art            # artwork folders on it
 PLEX_ART_IMG=/mnt/media_rw/*/lanflix/plex.img # optional: the ext4 disk is a FILE on an exFAT card
 ```
 
-**The card can stay exFAT** (normal Android storage): put a 100 GB ext4 image
+**Simplest: a plain folder on Android's exFAT card** - `PLEX_ART_DISK=android`,
+`PLEX_ART=/mnt/media_rw/*/lanflix/plex-art`. Plex's user is in Android's
+`media_rw` group, so it writes there directly; its artwork needs no symlinks.
+Format the card in Android (128 KB clusters) or on a PC with a small
+"allocation unit" (32-128 KB): with 8 MB clusters every poster AND every folder
+takes 8 MB, and the card fills after ~14,000 of them. One limit: posters Plex
+copies from images next to your videos fail with "Operation not permitted"
+(exFAT can't take Linux owners); downloaded artwork is fine.
+
+**Or an ext4 disk image file on the exFAT card:** put a 100 GB ext4 image
 file on it (`dd if=/dev/zero of=/mnt/media_rw/<id>/lanflix/plex.img bs=4M
 count=25600`, then `mke2fs -t ext4 -L lanflix-sd -m 0 -F` on the file) and set
 `PLEX_ART_IMG`. `lanflix-disk` attaches it with `losetup` (waiting up to 90 s
