@@ -14,6 +14,8 @@
 # phone's internal storage. Exit 0 = artwork on the card, 3 = fallback.
 # ~/.lanflix-android.conf:  PLEX_ART_DISK=lanflix-sd  PLEX_ART=/data/lanflix-sd/plex-art
 #                           [PLEX_ART_IMG=/mnt/media_rw/*/lanflix/plex.img]
+#   or, card left as Android's exFAT:
+#                           PLEX_ART_DISK=android  PLEX_ART=/mnt/media_rw/*/lanflix/plex-art
 ROOTFS=$1
 LABEL=${2:-lanflix-sd}
 DIR=${3:-/data/lanflix-sd/plex-art}
@@ -32,11 +34,28 @@ release() { n=0; while bound "$1" && [ $n -lt 5 ]; do umount "$1" 2>/dev/null ||
 # Without a writable copy Plex refuses every connection from other devices.
 ART="Metadata Media Cache/PhotoTranscoder"
 ok=1
-# artwork may be repaired with -y: the worst case is lost posters
-LANFLIX_FSCK=-y sh "$HERE/lanflix-disk" mount "$LABEL" "$MNT" || ok=0
+if [ "$LABEL" = android ]; then
+  # PLEX_ART_DISK=android: a plain folder on the card exactly as Android mounts
+  # it (exFAT at /mnt/media_rw/<id>, group media_rw, which Plex's user is in).
+  # Plex's artwork needs no symlinks (0 among the files it wrote), so exFAT works.
+  # PLEX_ART may be a glob (/mnt/media_rw/*/lanflix/plex-art); waits up to 90 s
+  # for Android to mount the card after boot.
+  n=0; FOUND=""
+  while [ $n -lt 45 ]; do
+    for c in ${DIR%/lanflix/*}; do [ -d "$c" ] && { FOUND=$c/lanflix/${DIR##*/lanflix/}; break; }; done
+    [ -n "$FOUND" ] && break
+    sleep 2; n=$((n+1))
+  done
+  if [ -n "$FOUND" ]; then DIR=$FOUND; MNT=${DIR%%/lanflix/*}; mkdir -p "$DIR" || ok=0
+  else echo "card folder $DIR not found (SD card missing or not mounted by Android)"; ok=0; fi
+else
+  # artwork may be repaired with -y: the worst case is lost posters
+  LANFLIX_FSCK=-y sh "$HERE/lanflix-disk" mount "$LABEL" "$MNT" || ok=0
+fi
 if [ $ok = 1 ]; then
-  for d in $ART; do mkdir -p "$DIR/$d" && chown 999:999 "$DIR/$d" || ok=0; done
-  chown 999:999 "$DIR" "$DIR/Cache" || ok=0
+  for d in $ART; do mkdir -p "$DIR/$d" || ok=0; done
+  # ext4: owned by Plex's user. exFAT: ownership is fixed by the mount (media_rw)
+  [ "$LABEL" = android ] || chown 999:999 "$DIR" "$DIR/Cache" "$DIR/Metadata" "$DIR/Media" "$DIR/Cache/PhotoTranscoder" || ok=0
 fi
 # first time: bring what is already on internal storage (Media is small and
 # slow to rebuild; Metadata/PhotoTranscoder re-download anyway)
