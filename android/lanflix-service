@@ -15,22 +15,31 @@ NW=$HOME/lanflix-netwatch
 if [ -f "$NW" ]; then
   case "$ACTION" in start|restart) sh "$NW" start >/dev/null ;; stop) sh "$NW" stop >/dev/null ;; esac
 fi
+# Mounts and Plex/rclone/watcher all live in Android's GLOBAL mount namespace
+# (su -M), whoever runs this: the boot guard (global), Termux:Boot or an SSH
+# shell (the Termux app's own namespace). Mixed, Plex can't see mounts made
+# later, and "already mounted?" checks against the wrong namespace stack
+# duplicate mounts. So mounts are made with su -M and checked against init's
+# (global) list.
+SU="su -M"
+GMF="$HOME/.lanflix-global-mounts"
+$SU -c "cat /proc/1/mounts" > "$GMF" 2>/dev/null || cp /proc/mounts "$GMF"
 for m in proc sys dev dev/pts; do
-  grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
+  grep -q " $ROOTFS/$m " "$GMF" 2>/dev/null || $SU -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
 done
 # The kernel's FUSE control folder sits on its own mount inside /sys, which a
 # plain bind of /sys leaves out. LANflix reads it to spot a jammed rclone
 # (thousands of unanswered requests) and to release it.
 FC=/sys/fs/fuse/connections
-grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
-grep -q " $ROOTFS/dev/shm " /proc/mounts 2>/dev/null || \
-  su -c "mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'" 2>/dev/null
+grep -q " $ROOTFS$FC " "$GMF" 2>/dev/null || $SU -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
+grep -q " $ROOTFS/dev/shm " "$GMF" 2>/dev/null || \
+  $SU -c "mount -t tmpfs -o size=512m,mode=1777 tmpfs '$ROOTFS/dev/shm'" 2>/dev/null
 # Ubuntu's clock zone = the phone's (else it runs on UTC: logs 6 h off and
 # "quiet hours" for the artwork refresh landing in the middle of the day)
 TZN=$(getprop persist.sys.timezone 2>/dev/null)
 if [ -n "$TZN" ] && [ -f "$ROOTFS/usr/share/zoneinfo/$TZN" ] && \
    [ "$(readlink "$ROOTFS/etc/localtime" 2>/dev/null)" != "/usr/share/zoneinfo/$TZN" ]; then
-  su -c "ln -sfn '/usr/share/zoneinfo/$TZN' '$ROOTFS/etc/localtime' && echo '$TZN' > '$ROOTFS/etc/timezone'"
+  $SU -c "ln -sfn '/usr/share/zoneinfo/$TZN' '$ROOTFS/etc/localtime' && echo '$TZN' > '$ROOTFS/etc/timezone'"
 fi
 # Optional: keep Plex's data on another volume. ~/.lanflix-android.conf:
 #   PLEX_DISK=lanflix-sd  PLEX_DATA=/data/lanflix-sd/lanflix-plex   (an ext4 SD card, see lanflix-disk)
@@ -40,12 +49,12 @@ fi
 # a brand-new server (no libraries, no settings).
 [ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
 if [ -n "${PLEX_DISK:-}" ]; then
-  su -c "LANFLIX_DISK_IMG='${PLEX_DISK_IMG:-}' sh '$HOME/lanflix-disk' mount '$PLEX_DISK' '${PLEX_DISK_MNT:-/data/lanflix-sd}'" >&2 || {
+  $SU -c "LANFLIX_DISK_IMG='${PLEX_DISK_IMG:-}' sh '$HOME/lanflix-disk' mount '$PLEX_DISK' '${PLEX_DISK_MNT:-/data/lanflix-sd}'" >&2 || {
     echo "ERROR: Plex's disk '$PLEX_DISK' is not available - not starting (see docs/ANDROID.md)" >&2
     exit 1; }
 fi
-if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " /proc/mounts 2>/dev/null; then
-  su -c "[ -d '$PLEX_DATA' ] && mkdir -p '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || {
+if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " "$GMF" 2>/dev/null; then
+  $SU -c "[ -d '$PLEX_DATA' ] && mkdir -p '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || {
     echo "ERROR: Plex data folder PLEX_DATA=$PLEX_DATA could not be attached - not starting (see docs/ANDROID.md)" >&2
     exit 1; }
 fi
@@ -57,8 +66,8 @@ fi
 if [ -n "${PLEX_DB:-}" ]; then
   PDB="$ROOTFS/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases"
   PDBM=$(printf '%s' "$PDB" | sed 's/ /\\040/g')
-  if ! grep -qF " $PDBM " /proc/mounts 2>/dev/null; then
-    su -c "[ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] && mkdir -p '$PDB' && mount --bind '$PLEX_DB' '$PDB'" || {
+  if ! grep -qF " $PDBM " "$GMF" 2>/dev/null; then
+    $SU -c "[ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] && mkdir -p '$PDB' && mount --bind '$PLEX_DB' '$PDB'" || {
       echo "ERROR: Plex database PLEX_DB=$PLEX_DB could not be attached - not starting (see docs/ANDROID.md)" >&2
       exit 1; }
   fi
@@ -67,16 +76,16 @@ fi
 # ~/.lanflix-android.conf:  PLEX_ART_DISK=lanflix-sd  PLEX_ART=/data/lanflix-sd/plex-art
 # A missing card only means blank posters - Plex starts anyway.
 if [ -n "${PLEX_ART_DISK:-}" ]; then
-  su -c "LANFLIX_DISK_IMG='${PLEX_ART_IMG:-}' sh '$HOME/lanflix-art' '$ROOTFS' '$PLEX_ART_DISK' '${PLEX_ART:-/data/lanflix-sd/plex-art}'" >&2
+  $SU -c "LANFLIX_DISK_IMG='${PLEX_ART_IMG:-}' sh '$HOME/lanflix-art' '$ROOTFS' '$PLEX_ART_DISK' '${PLEX_ART:-/data/lanflix-sd/plex-art}'" >&2
 fi
 # The phone's own storage (Download, Movies, …) appears READ-ONLY at /mnt/phone,
 # so Plex libraries can use local files.  PHONE_STORAGE=off in
 # ~/.lanflix-android.conf turns it off. Never left attached writable.
 PHONE_STORAGE=${PHONE_STORAGE:-/data/media/0}
-if [ "$PHONE_STORAGE" != off ] && ! grep -q " $ROOTFS/mnt/phone " /proc/mounts 2>/dev/null; then
-  su -c "[ -d '$PHONE_STORAGE' ] && mkdir -p '$ROOTFS/mnt/phone' && mount --bind '$PHONE_STORAGE' '$ROOTFS/mnt/phone' && { /data/adb/magisk/busybox mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || { umount '$ROOTFS/mnt/phone'; echo 'WARNING: phone storage not attached (could not make it read-only)' >&2; }; }" 2>/dev/null
+if [ "$PHONE_STORAGE" != off ] && ! grep -q " $ROOTFS/mnt/phone " "$GMF" 2>/dev/null; then
+  $SU -c "[ -d '$PHONE_STORAGE' ] && mkdir -p '$ROOTFS/mnt/phone' && mount --bind '$PHONE_STORAGE' '$ROOTFS/mnt/phone' && { /data/adb/magisk/busybox mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || { umount '$ROOTFS/mnt/phone'; echo 'WARNING: phone storage not attached (could not make it read-only)' >&2; }; }" 2>/dev/null
 fi
-su -c "$CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /usr/local/bin/lanflix-svc $ACTION ${2:-40}"
+$SU -c "$CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /usr/local/bin/lanflix-svc $ACTION ${2:-40}"
 rc=$?
 [ "$ACTION" = stop ] && command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
 exit $rc

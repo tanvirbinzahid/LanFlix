@@ -5,14 +5,23 @@ set -u
 ROOTFS=${UBUNTU_ROOTFS:-$HOME/ubuntu-rootfs}
 CHROOT=/data/data/com.termux/files/usr/bin/chroot; [ -x "$CHROOT" ] || CHROOT=/system/bin/chroot
 UP=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Mounts and Plex/rclone/watcher all live in Android's GLOBAL mount namespace
+# (su -M), whoever runs this: the boot guard (global), Termux:Boot or an SSH
+# shell (the Termux app's own namespace). Mixed, Plex can't see mounts made
+# later, and "already mounted?" checks against the wrong namespace stack
+# duplicate mounts. So mounts are made with su -M and checked against init's
+# (global) list.
+SU="su -M"
+GMF="$HOME/.lanflix-global-mounts"
+$SU -c "cat /proc/1/mounts" > "$GMF" 2>/dev/null || cp /proc/mounts "$GMF"
 for m in proc sys dev dev/pts; do
-  grep -q " $ROOTFS/$m " /proc/mounts 2>/dev/null || su -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
+  grep -q " $ROOTFS/$m " "$GMF" 2>/dev/null || $SU -c "mount -o bind /$m '$ROOTFS/$m'" 2>/dev/null
 done
 # The kernel's FUSE control folder sits on its own mount inside /sys, which a
 # plain bind of /sys leaves out. LANflix reads it to spot a jammed rclone
 # (thousands of unanswered requests) and to release it.
 FC=/sys/fs/fuse/connections
-grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
+grep -q " $ROOTFS$FC " "$GMF" 2>/dev/null || $SU -c "[ -d $FC/. ] && mkdir -p '$ROOTFS$FC' && mount -o bind $FC '$ROOTFS$FC'" 2>/dev/null
 # Optional: keep Plex's data on another volume. ~/.lanflix-android.conf:
 #   PLEX_DISK=lanflix-sd  PLEX_DATA=/data/lanflix-sd/lanflix-plex   (an ext4 SD card, see lanflix-disk)
 #   + PLEX_DISK_IMG=/mnt/media_rw/*/lanflix/plex.img                 (that ext4 disk as a file on an exFAT card)
@@ -21,12 +30,12 @@ grep -q " $ROOTFS$FC " /proc/mounts 2>/dev/null || su -c "[ -d $FC/. ] && mkdir 
 # a brand-new server (no libraries, no settings).
 [ -f "$HOME/.lanflix-android.conf" ] && . "$HOME/.lanflix-android.conf"
 if [ -n "${PLEX_DISK:-}" ]; then
-  su -c "LANFLIX_DISK_IMG='${PLEX_DISK_IMG:-}' sh '$HOME/lanflix-disk' mount '$PLEX_DISK' '${PLEX_DISK_MNT:-/data/lanflix-sd}'" >&2 || {
+  $SU -c "LANFLIX_DISK_IMG='${PLEX_DISK_IMG:-}' sh '$HOME/lanflix-disk' mount '$PLEX_DISK' '${PLEX_DISK_MNT:-/data/lanflix-sd}'" >&2 || {
     echo "ERROR: Plex's disk '$PLEX_DISK' is not available - not starting (see docs/ANDROID.md)" >&2
     exit 1; }
 fi
-if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " /proc/mounts 2>/dev/null; then
-  su -c "[ -d '$PLEX_DATA' ] && mkdir -p '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || {
+if [ -n "${PLEX_DATA:-}" ] && ! grep -q " $ROOTFS/var/lib/plexmediaserver " "$GMF" 2>/dev/null; then
+  $SU -c "[ -d '$PLEX_DATA' ] && mkdir -p '$ROOTFS/var/lib/plexmediaserver' && mount --bind '$PLEX_DATA' '$ROOTFS/var/lib/plexmediaserver'" || {
     echo "ERROR: Plex data folder PLEX_DATA=$PLEX_DATA could not be attached - not starting (see docs/ANDROID.md)" >&2
     exit 1; }
 fi
@@ -38,8 +47,8 @@ fi
 if [ -n "${PLEX_DB:-}" ]; then
   PDB="$ROOTFS/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases"
   PDBM=$(printf '%s' "$PDB" | sed 's/ /\\040/g')
-  if ! grep -qF " $PDBM " /proc/mounts 2>/dev/null; then
-    su -c "[ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] && mkdir -p '$PDB' && mount --bind '$PLEX_DB' '$PDB'" || {
+  if ! grep -qF " $PDBM " "$GMF" 2>/dev/null; then
+    $SU -c "[ -f '$PLEX_DB/com.plexapp.plugins.library.db' ] && mkdir -p '$PDB' && mount --bind '$PLEX_DB' '$PDB'" || {
       echo "ERROR: Plex database PLEX_DB=$PLEX_DB could not be attached - not starting (see docs/ANDROID.md)" >&2
       exit 1; }
   fi
@@ -48,14 +57,14 @@ fi
 # ~/.lanflix-android.conf:  PLEX_ART_DISK=lanflix-sd  PLEX_ART=/data/lanflix-sd/plex-art
 # A missing card only means blank posters - Plex starts anyway.
 if [ -n "${PLEX_ART_DISK:-}" ]; then
-  su -c "LANFLIX_DISK_IMG='${PLEX_ART_IMG:-}' sh '$HOME/lanflix-art' '$ROOTFS' '$PLEX_ART_DISK' '${PLEX_ART:-/data/lanflix-sd/plex-art}'" >&2
+  $SU -c "LANFLIX_DISK_IMG='${PLEX_ART_IMG:-}' sh '$HOME/lanflix-art' '$ROOTFS' '$PLEX_ART_DISK' '${PLEX_ART:-/data/lanflix-sd/plex-art}'" >&2
 fi
 # The phone's own storage (Download, Movies, …) appears READ-ONLY at /mnt/phone,
 # so Plex libraries can use local files.  PHONE_STORAGE=off in
 # ~/.lanflix-android.conf turns it off. Never left attached writable.
 PHONE_STORAGE=${PHONE_STORAGE:-/data/media/0}
-if [ "$PHONE_STORAGE" != off ] && ! grep -q " $ROOTFS/mnt/phone " /proc/mounts 2>/dev/null; then
-  su -c "[ -d '$PHONE_STORAGE' ] && mkdir -p '$ROOTFS/mnt/phone' && mount --bind '$PHONE_STORAGE' '$ROOTFS/mnt/phone' && { /data/adb/magisk/busybox mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || { umount '$ROOTFS/mnt/phone'; echo 'WARNING: phone storage not attached (could not make it read-only)' >&2; }; }" 2>/dev/null
+if [ "$PHONE_STORAGE" != off ] && ! grep -q " $ROOTFS/mnt/phone " "$GMF" 2>/dev/null; then
+  $SU -c "[ -d '$PHONE_STORAGE' ] && mkdir -p '$ROOTFS/mnt/phone' && mount --bind '$PHONE_STORAGE' '$ROOTFS/mnt/phone' && { /data/adb/magisk/busybox mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || mount -o remount,bind,ro '$ROOTFS/mnt/phone' 2>/dev/null || { umount '$ROOTFS/mnt/phone'; echo 'WARNING: phone storage not attached (could not make it read-only)' >&2; }; }" 2>/dev/null
 fi
 ARGS=""
 for a in "$@"; do ARGS="$ARGS '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"; done
@@ -64,7 +73,7 @@ B64=$(printf 'cd /root; exec /usr/local/bin/lanflix%s\n' "$ARGS" | base64 | tr -
 # (piping into bash would hand the dashboard a pipe instead of the keyboard).
 RUN="echo $B64 | base64 -d > /root/.lanflix-cmd.sh; exec /bin/bash /root/.lanflix-cmd.sh"
 if [ -t 1 ]; then
-  exec su -c "exec $CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=${TERM:-xterm-256color} LANG=C.UTF-8 /usr/bin/script -qec '/bin/bash -c \"$RUN\"' /dev/null"
+  exec $SU -c "exec $CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=${TERM:-xterm-256color} LANG=C.UTF-8 /usr/bin/script -qec '/bin/bash -c \"$RUN\"' /dev/null"
 else
-  exec su -c "exec $CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /bin/bash -c '$RUN'"
+  exec $SU -c "exec $CHROOT '$ROOTFS' /usr/bin/env -i PATH=$UP HOME=/root TERM=dumb LANG=C.UTF-8 /bin/bash -c '$RUN'"
 fi
