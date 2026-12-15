@@ -2,7 +2,8 @@
 # lanflix-art ROOTFS [LABEL] [DIR]                         (runs as root, via su)
 #
 # Puts ONLY Plex's artwork and other files it can rebuild (Metadata =
-# posters/backgrounds, Cache = resized images, Media = video thumbnails; tens
+# posters/backgrounds, Cache/PhotoTranscoder = resized images, Media = video
+# thumbnails; tens
 # of GB) on an ext4 SD card - or an ext4 disk image file on an exFAT card
 # (LANFLIX_DISK_IMG, see lanflix-disk). The database, settings and watch
 # history stay on internal storage, so a flaky card can only cost posters,
@@ -27,20 +28,26 @@ target_of() { printf '%s' "$1" | sed 's/ /\\040/g'; }
 bound() { grep -qF " $(target_of "$1") " /proc/mounts 2>/dev/null; }
 release() { n=0; while bound "$1" && [ $n -lt 5 ]; do umount "$1" 2>/dev/null || umount -l "$1"; n=$((n+1)); done; }
 
+# NOT all of Cache: it also holds Plex's HTTPS certificate (certificate.p12).
+# Without a writable copy Plex refuses every connection from other devices.
+ART="Metadata Media Cache/PhotoTranscoder"
 ok=1
 # artwork may be repaired with -y: the worst case is lost posters
 LANFLIX_FSCK=-y sh "$HERE/lanflix-disk" mount "$LABEL" "$MNT" || ok=0
 if [ $ok = 1 ]; then
-  mkdir -p "$DIR/Metadata" "$DIR/Cache" "$DIR/Media" && chown 999:999 "$DIR" "$DIR/Metadata" "$DIR/Cache" "$DIR/Media" || ok=0
+  for d in $ART; do mkdir -p "$DIR/$d" && chown 999:999 "$DIR/$d" || ok=0; done
+  chown 999:999 "$DIR" "$DIR/Cache" || ok=0
 fi
 # first time: bring what is already on internal storage (Media is small and
-# slow to rebuild; Metadata/Cache re-download anyway)
+# slow to rebuild; Metadata/PhotoTranscoder re-download anyway)
 if [ $ok = 1 ] && ! bound "$PMS/Media" && [ -z "$(ls -A "$DIR/Media" 2>/dev/null)" ] && [ -n "$(ls -A "$PMS/Media" 2>/dev/null)" ]; then
   cp -a "$PMS/Media/." "$DIR/Media/" && echo "copied Media ($(du -sm "$DIR/Media" | cut -f1) MB) to the card" || ok=0
 fi
-for d in Metadata Cache Media; do
+# an older layout bound all of Cache - give Cache back to internal storage
+release "$PMS/Cache"
+for d in $ART; do
   T="$PMS/$d"
-  mkdir -p "$T"
+  mkdir -p "$T" && chown 999:999 "$T"
   release "$T"
   if [ $ok = 1 ]; then
     mount --bind "$DIR/$d" "$T" || ok=0
@@ -50,7 +57,7 @@ if [ $ok = 1 ]; then
   echo "artwork on $DIR ($(df -h "$MNT" | awk 'END{print $4}') free)"
   exit 0
 fi
-for d in Metadata Cache Media; do
+for d in $ART; do
   T="$PMS/$d"; release "$T"
   mkdir -p "$EMPTY/$d"
   mount --bind "$EMPTY/$d" "$T" && { $BB mount -o remount,bind,ro "$T" 2>/dev/null || mount -o remount,bind,ro "$T"; }
