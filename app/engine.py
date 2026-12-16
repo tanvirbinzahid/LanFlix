@@ -302,7 +302,9 @@ class Engine:
             n = sessions() or 0
             pids = tuple(sorted({r["pid"] for r in others}))
             srcs = sorted({stuckproc.source_of(r["file"], mount) for r in others})
-            what = f"{len(others)} Plex read(s)" + (f" from {', '.join(srcs)}" if srcs != ["?"] else "")
+            # no source name here: inside Plex the open file isn't necessarily the hung thread's
+            what = f"{len(others)} Plex read(s)"
+            del srcs
             if n:
                 if pids not in h["noted"]:
                     h["noted"].add(pids)

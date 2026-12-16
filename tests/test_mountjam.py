@@ -320,4 +320,4 @@ def test_hung_thread_inside_a_streaming_plex_is_seen(monkeypatch):
     for t in range(0, int(E.HUNG_READ_S) + 2 * int(E.HUNG_CHECK_S), int(E.HUNG_CHECK_S)):
         e._hung_readers({}, now=float(t), scan=scan, kill=killed.append)
     assert not killed and not resets and len(e.events) == 1
-    assert "1 Plex read(s) from BDFlix4 hung" in e.events[0] and "waits" in e.events[0]
+    assert "1 Plex read(s) hung" in e.events[0] and "waits" in e.events[0]
