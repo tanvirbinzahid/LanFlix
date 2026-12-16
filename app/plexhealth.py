@@ -466,11 +466,13 @@ def apply_tuning(targets: dict[str, str], respect_user: bool = True) -> dict:
     if respect_user:
         kept = user_owned(cur, targets, state)
         state["user"].update(kept)
-        targets = {k: v for k, v in targets.items() if k not in state["user"]}
+        # Each setting is tuned AT MOST ONCE, ever (user, 2026-12-16: "why are these changes not
+        # respected and undone every time"). After that it belongs to the user, whatever its value.
+        targets = {k: v for k, v in targets.items() if k not in state["user"] and k not in state["set"]}
     else:
         for k in targets:
             state["user"].pop(k, None)
-    for k, v in targets.items():                 # already at the tuned value: ours
+    for k, v in targets.items():                 # already at the tuned value: counts as tuned once
         if str((cur.get(k) or {}).get("value")) == v:
             state["set"][k] = v
     plan = tuning_plan(cur, targets)

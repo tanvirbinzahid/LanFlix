@@ -2,6 +2,9 @@
 /settings.json
 /mount-links.json
 /mount-links.json.*
+/plex-tuning.json
+/plex-refresh.json
+/plex.user-stopped
 *.log
 crash-stack.log
 media-mount/

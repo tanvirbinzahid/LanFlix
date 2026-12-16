@@ -23,6 +23,8 @@ ACTS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(ph, "STOP_MARKER", tmp_path / "plex.user-stopped")
     monkeypatch.setattr(ph, "REFRESH_MARKER", tmp_path / "plex-refresh.json")
+    monkeypatch.setattr(ph, "TUNE_STATE", tmp_path / "plex-tuning.json")
+    monkeypatch.setattr(ph, "DATA_DIR", tmp_path)
     monkeypatch.setattr(eng_mod, "EVENTS_LOG", tmp_path / "events.log")
     monkeypatch.setattr(eng_mod, "load", lambda: {"plex_watchdog": True, "auto_heal": True,
                                                    "plex_tuning": True, "plex_scan_interval": "12h",
@@ -726,3 +728,32 @@ def test_tuning_keeps_a_setting_the_user_changed_in_plex(sandbox, monkeypatch):
     assert not puts and r["kept"] == {"ScannerLowPriority": "0"}
     r = ph.apply_tuning(targets, respect_user=False)                     # `plex tune --apply`
     assert puts and prefs == {"ScheduledLibraryUpdateInterval": "43200", "ScannerLowPriority": "1"}
+
+
+def test_each_setting_is_tuned_at_most_once_ever(sandbox, monkeypatch):
+    # 2026-12-16: the user turned automatic + partial scans back on in Plex; LANflix must never
+    # switch them off again, even if it can't tell the change was the user's
+    prefs = {"FSEventLibraryUpdatesEnabled": "1", "ScheduledLibraryUpdateInterval": "3600"}
+    puts = []
+    monkeypatch.setattr(ph, "read_prefs", lambda ids: {k: {"value": v, "enum": []}
+                                                       for k, v in prefs.items() if k in ids})
+
+    def put(path, method="GET"):
+        import urllib.parse
+        q = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
+        puts.append(q)
+        prefs.update(q)
+        return {"status": 200}
+    import app.plexm as plexm
+    monkeypatch.setattr(plexm, "_request", put)
+    targets = {"FSEventLibraryUpdatesEnabled": "0", "ScheduledLibraryUpdateInterval": "43200"}
+    ph.apply_tuning(targets)                                  # first time: tuned
+    assert puts == [{"FSEventLibraryUpdatesEnabled": "0", "ScheduledLibraryUpdateInterval": "43200"}]
+    st = ph._tune_state()
+    st["set"]["FSEventLibraryUpdatesEnabled"] = "1"          # even a muddled record of what it wrote
+    ph._save_tune_state(st)
+    prefs.update(FSEventLibraryUpdatesEnabled="1", ScheduledLibraryUpdateInterval="3600")
+    for _ in range(3):
+        ph.apply_tuning(targets)
+    assert len(puts) == 1 and prefs == {"FSEventLibraryUpdatesEnabled": "1",
+                                        "ScheduledLibraryUpdateInterval": "3600"}
