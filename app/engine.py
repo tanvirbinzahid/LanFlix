@@ -265,30 +265,33 @@ class Engine:
         mount = str(current_mount() or "")
         rows = (scan or stuckproc.blocked_readers)(mount)
         seen, alive = h["seen"], {}
+        key = lambda r: (r["pid"], r.get("tid", r["pid"]))   # noqa: E731 - per thread
         for r in rows:
-            prev = seen.get(r["pid"])
-            if prev and prev[1] == r["rchar"] and prev[2] == r["file"]:
-                alive[r["pid"]] = prev                     # still not a byte further
+            prev = seen.get(key(r))
+            if prev and prev[1] == r["rchar"]:
+                alive[key(r)] = prev                       # still not a byte further
             else:
-                alive[r["pid"]] = (now, r["rchar"], r["file"])
+                alive[key(r)] = (now, r["rchar"], r["file"])
         h["seen"] = alive
-        hung = [r for r in rows if now - alive[r["pid"]][0] >= HUNG_READ_S]
+        hung = [r for r in rows if now - alive[key(r)][0] >= HUNG_READ_S]
         if not hung:
-            h["noted"] &= set(alive)
+            h["noted"] = {k for k in h["noted"] if any(p in {a[0] for a in alive} for p in k)}
             return
         kill = kill or (lambda pid: os.kill(pid, 9))
         helpers = [r for r in hung if r["comm"] in stuckproc.KILLABLE]
         others = [r for r in hung if r["comm"] not in stuckproc.KILLABLE]
         if helpers:
-            mins = int(max(now - alive[r["pid"]][0] for r in helpers) / 60)
-            done = []
+            mins = int(max(now - alive[key(r)][0] for r in helpers) / 60)
+            done, gone = [], set()
             for r in helpers:
-                try:
-                    kill(r["pid"])
-                    done.append(r)
-                except OSError:
-                    pass
-                alive.pop(r["pid"], None)
+                if r["pid"] not in gone:
+                    try:
+                        kill(r["pid"])
+                        gone.add(r["pid"])
+                        done.append(r)
+                    except OSError:
+                        pass
+                alive.pop(key(r), None)
             if done:
                 srcs = sorted({stuckproc.source_of(r["file"], mount) for r in done})
                 self.event(f"Mount: {len(done)} Plex background job(s) hung {mins}+ min reading from "
@@ -297,20 +300,20 @@ class Engine:
         if others:
             from .plexhealth import sessions
             n = sessions() or 0
-            key = tuple(sorted(r["pid"] for r in others))
+            pids = tuple(sorted({r["pid"] for r in others}))
             srcs = sorted({stuckproc.source_of(r["file"], mount) for r in others})
+            what = f"{len(others)} Plex read(s)" + (f" from {', '.join(srcs)}" if srcs != ["?"] else "")
             if n:
-                if key not in h["noted"]:
-                    h["noted"].add(key)
-                    self.event(f"Mount: a Plex read from {', '.join(srcs)} hung for "
-                               f"{int(HUNG_READ_S / 60)}+ min - {n} watching, so the mount reset "
-                               "waits until they stop")
+                if pids not in h["noted"]:
+                    h["noted"].add(pids)
+                    self.event(f"Mount: {what} hung for {int(HUNG_READ_S / 60)}+ min (scans/analysis "
+                               f"stop there) - {n} watching, so the mount reset waits until they stop")
                 return
             for r in others:
-                alive.pop(r["pid"], None)
-            h["noted"].discard(key)
-            self.event(f"Mount: a Plex read from {', '.join(srcs)} hung for {int(HUNG_READ_S / 60)}+ "
-                       "min. Nobody watching: resetting the mount")
+                alive.pop(key(r), None)
+            h["noted"].discard(pids)
+            self.event(f"Mount: {what} hung for {int(HUNG_READ_S / 60)}+ min. Nobody watching: "
+                       "resetting the mount")
             self._reset_mount("remount_hung")
 
     def _reset_mount(self, name: str) -> None:

@@ -24,10 +24,17 @@ def _read(p: Path) -> str:
 
 
 def blocked_readers(mount: str, proc: str = "/proc") -> list[dict]:
-    """Plex processes with a task in D state and a file open under `mount`.
+    """Plex THREADS in D state reading the media mount.
 
-    Returns [{pid, comm, file, rchar}]; rchar (bytes read so far) lets the
-    caller tell a slow read (moves) from a hung one (doesn't)."""
+    Per thread, not per process (2026-12-16): four Plex Media Server threads
+    (the scanner pipe, media analysis) hung 3 h on reads of a source that had
+    been down, while the same process kept streaming a film - its total read
+    counter moved, so a per-process check called it healthy.
+
+    A thread counts when its kernel stack is in FUSE (or, if the stack can't
+    be read, its process has a file open under `mount`). Returns
+    [{pid, tid, comm, file, rchar}]; rchar is the thread's bytes read so far,
+    so the caller tells a slow read (moves) from a hung one (doesn't)."""
     if not mount:
         return []
     m = str(mount).rstrip("/") + "/"
@@ -45,31 +52,45 @@ def blocked_readers(mount: str, proc: str = "/proc") -> list[dict]:
             tasks = os.listdir(base / "task")
         except OSError:
             continue
-        if not any(_state(base / "task" / t) == "D" for t in tasks):
+        dtasks = [t for t in tasks if _state(base / "task" / t) == "D"]
+        if not dtasks:
             continue
-        f = ""
-        try:
-            for fd in os.listdir(base / "fd"):
-                try:
-                    tgt = os.readlink(base / "fd" / fd)
-                except OSError:
-                    continue
-                if tgt.startswith(m):
-                    f = tgt
-                    break
-        except OSError:
-            continue
-        if not f:
-            continue
-        rchar = 0
-        for line in _read(base / "io").splitlines():
-            if line.startswith("rchar:"):
-                try:
-                    rchar = int(line.split()[1])
-                except (IndexError, ValueError):
-                    pass
-        out.append({"pid": int(pid), "comm": comm, "file": f, "rchar": rchar})
+        f = _mount_file(base, m)
+        for t in dtasks:
+            tb = base / "task" / t
+            stack = _read(tb / "stack")
+            if stack:
+                if "fuse" not in stack:
+                    continue                      # blocked on something else (SD card, DB)
+            elif not f:
+                continue
+            out.append({"pid": int(pid), "tid": int(t), "comm": comm, "file": f or m,
+                        "rchar": _rchar(tb / "io")})
     return out
+
+
+def _mount_file(base: Path, m: str) -> str:
+    try:
+        for fd in os.listdir(base / "fd"):
+            try:
+                tgt = os.readlink(base / "fd" / fd)
+            except OSError:
+                continue
+            if tgt.startswith(m):
+                return tgt
+    except OSError:
+        pass
+    return ""
+
+
+def _rchar(io: Path) -> int:
+    for line in _read(io).splitlines():
+        if line.startswith("rchar:"):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return 0
+    return 0
 
 
 def _state(task: Path) -> str:

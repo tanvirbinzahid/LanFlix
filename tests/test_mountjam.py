@@ -300,6 +300,24 @@ def test_blocked_readers_reads_proc(tmp_path):
         import pytest
         pytest.skip("no symlinks here")
     from pathlib import PurePosixPath
+    (p / "task" / "42" / "io").write_text("rchar: 123\nwchar: 0\n")
     rows = stuckproc.blocked_readers(PurePosixPath("/srv/media-mount"), proc=str(tmp_path / "proc"))
-    assert rows == [{"pid": 42, "comm": "Plex Media Scan", "file": F, "rchar": 123}]
+    assert rows == [{"pid": 42, "tid": 42, "comm": "Plex Media Scan", "file": F, "rchar": 123}]
+    (p / "task" / "42" / "stack").write_text("[<0>] mmc_wait_for_req+0x1\n")   # blocked on the SD card
+    assert stuckproc.blocked_readers("/srv/media-mount", proc=str(tmp_path / "proc")) == []
     assert stuckproc.source_of(F, "/srv/media-mount") == "BDFlix4"
+
+
+def test_hung_thread_inside_a_streaming_plex_is_seen(monkeypatch):
+    # 2026-12-16: PMS ScannerPipe + 3 analysis threads hung 3 h while the same process streamed Rog
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=1)
+    step = {"n": 0}
+
+    def scan(m):
+        step["n"] += 1
+        return [{"pid": 100, "tid": 101, "comm": "Plex Media Serv", "file": F, "rchar": 5},       # hung
+                {"pid": 100, "tid": 102, "comm": "Plex Media Serv", "file": F, "rchar": step["n"]}]  # stream
+    for t in range(0, int(E.HUNG_READ_S) + 2 * int(E.HUNG_CHECK_S), int(E.HUNG_CHECK_S)):
+        e._hung_readers({}, now=float(t), scan=scan, kill=killed.append)
+    assert not killed and not resets and len(e.events) == 1
+    assert "1 Plex read(s) from BDFlix4 hung" in e.events[0] and "waits" in e.events[0]
