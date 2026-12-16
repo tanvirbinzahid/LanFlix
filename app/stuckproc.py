@@ -69,6 +69,22 @@ def blocked_readers(mount: str, proc: str = "/proc") -> list[dict]:
     return out
 
 
+def item_of(pid: int, proc: str = "/proc") -> int | None:
+    """The library item a Plex matcher works on (`--item 845015` on its command line)."""
+    try:
+        with open(os.path.join(proc, str(pid), "cmdline"), "rb") as f:
+            args = f.read().decode("utf-8", "replace").split("\0")
+    except OSError:
+        return None
+    for i, a in enumerate(args[:-1]):
+        if a == "--item":
+            try:
+                return int(args[i + 1])
+            except ValueError:
+                return None
+    return None
+
+
 def _mount_file(base: Path, m: str) -> str:
     try:
         for fd in os.listdir(base / "fd"):

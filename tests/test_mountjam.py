@@ -241,8 +241,11 @@ def _hung_engine(monkeypatch, viewers=0):
     from app import engine as E
     from app import plexhealth, rclone
     e = E.Engine.__new__(E.Engine)
-    e._hung = {"seen": {}, "next": 0.0, "noted": set()}
+    e._hung = {"seen": {}, "next": 0.0, "noted": set(), "redo": None}
     e._busy = False
+    from types import SimpleNamespace
+    e.health = SimpleNamespace(reconnecting=False)
+    monkeypatch.setattr(plexhealth, "activities", lambda: [])
     e.events, resets, killed = [], [], []
     e.event = e.events.append
     e._reset_mount = resets.append
@@ -321,3 +324,58 @@ def test_hung_thread_inside_a_streaming_plex_is_seen(monkeypatch):
         e._hung_readers({}, now=float(t), scan=scan, kill=killed.append)
     assert not killed and not resets and len(e.events) == 1
     assert "1 Plex read(s) hung" in e.events[0] and "waits" in e.events[0]
+
+
+def test_after_a_hang_fix_what_it_stopped_is_started_again(monkeypatch, tmp_path):
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=0)
+    from app import plexhealth as ph
+    acts = {"now": [{"type": "library.update.section", "title": "Scanning Kolkata Bangla Movies",
+                     "section": "7"}]}
+    monkeypatch.setattr(ph, "activities", lambda: acts["now"])
+    issued, items = [], []
+    monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append((tuple(secs), force)) or
+                        {"sections": secs})
+    monkeypatch.setattr(ph, "refresh_items", lambda ids: items.extend(ids) or len(ids))
+    marker = {"sections": ["7", "1"], "names": {"7": "Kolkata Bangla Movies"}, "paused": False}
+    monkeypatch.setattr(ph, "refresh_marker", lambda: dict(marker))
+    monkeypatch.setattr(ph, "save_refresh_marker", lambda m: marker.update(m))
+    rows = [{"pid": 10235, "tid": 11007, "comm": "Plex Media Serv", "file": F, "rchar": 9},
+            {"pid": 15298, "tid": 15298, "comm": "Plex Media Scan", "file": F, "rchar": 1, "item": 845015}]
+    t = 0.0
+    while not resets:
+        e._hung_readers({}, now=t, scan=lambda m: rows, kill=killed.append)
+        t += E.HUNG_CHECK_S
+    assert killed == [15298] and resets == ["remount_hung"] and not issued
+    acts["now"] = []                                     # the reset stopped the scan and the refresh
+    rows = []
+    while t < E.HUNG_READ_S + E.REDO_AFTER_S + 3 * E.HUNG_CHECK_S:
+        e._hung_readers({}, now=t, scan=lambda m: rows, kill=killed.append)
+        t += E.HUNG_CHECK_S
+    assert (("7",), False) in issued and (("7",), True) in issued and items == [845015]
+    assert "started again" in e.events[-1] and "scan of Kolkata Bangla Movies" in e.events[-1]
+    n = len(issued)
+    e._hung_readers({}, now=t + 10 * E.HUNG_CHECK_S, scan=lambda m: [], kill=killed.append)
+    assert len(issued) == n                              # once, not every minute
+
+
+def test_redo_skips_what_is_running_again(monkeypatch):
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=0)
+    from app import plexhealth as ph
+    monkeypatch.setattr(ph, "activities", lambda: [
+        {"type": "library.update.section", "title": "Scanning", "section": "7"},
+        {"type": "library.update.item.metadata", "title": "Updating Metadata", "section": None}])
+    issued = []
+    monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append(secs) or {"sections": secs})
+    monkeypatch.setattr(ph, "refresh_marker", lambda: {"sections": ["7"], "paused": False})
+    e._plan_redo(0.0, sections={"7"}, refresh=True)
+    e._hung_readers({}, now=E.REDO_AFTER_S + 1, scan=lambda m: [], kill=killed.append)
+    assert issued == [] and e._hung["redo"] is None and not e.events
+
+
+def test_item_of_reads_the_matcher_command_line(tmp_path):
+    from app import stuckproc
+    (tmp_path / "5").mkdir()
+    (tmp_path / "5" / "cmdline").write_bytes(b"/usr/lib/plexmediaserver/Plex Media Scanner\0--match\0"
+                                             b"--item\0845015\0--content-type=application/json\0")
+    assert stuckproc.item_of(5, proc=str(tmp_path)) == 845015
+    assert stuckproc.item_of(6, proc=str(tmp_path)) is None

@@ -532,6 +532,16 @@ def issue_refresh(sections: list[str], force: bool) -> dict:
             "msg": f"refresh{' (all metadata)' if force else ''} started for {len(ok)}/{len(sections)} libraries"}
 
 
+def refresh_items(ids) -> int:
+    """Re-fetch metadata for single items (matcher jobs stopped as hung)."""
+    from .plexm import _request
+    n = 0
+    for i in ids:
+        r = _request(f"/library/metadata/{int(i)}/refresh", method="PUT")
+        n += bool(r and r.get("status") in (200, 202))
+    return n
+
+
 def start_metadata_refresh(sections: list[str], names: dict | None = None) -> dict:
     """Refresh all metadata (re-fetch artwork) ONE LIBRARY AT A TIME and remember
     it, so the engine re-issues it if Plex restarts before it finishes.

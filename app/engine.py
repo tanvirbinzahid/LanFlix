@@ -90,6 +90,7 @@ STUCK_EVERY_S = (1800.0) * _S             # at most one such reset per 30 min
 HUNG_READ_S = (600.0) * _S                # one Plex process blocked on the mount, not a byte read
                                           # for this long = hung (a dead source server)
 HUNG_CHECK_S = (60.0) * _S
+REDO_AFTER_S = (120.0) * _S               # after a hang fix: restart what it stopped this much later
 CANCEL_RETRY_S = (60.0) * _S              # a cancel Plex didn't answer is retried this soon
 FS_CHECK_S = (600.0) * _S                 # kernel log scan for disk/filesystem errors
 FS_NOTE_S = (3600.0) * _S                 # repeat a storage warning at most hourly
@@ -154,7 +155,7 @@ class Engine:
         self._fs = {"next": 0.0, "note": None, "seen": 0, "last": None}
         self._sched = {"next": 0.0, "waiting": None}
         self._stuck = {"since": None, "next": 0.0, "last": -1e18, "noted": False}
-        self._hung = {"seen": {}, "next": 0.0, "noted": set()}
+        self._hung = {"seen": {}, "next": 0.0, "noted": set(), "redo": None}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -262,6 +263,7 @@ class Engine:
         h["next"] = now + HUNG_CHECK_S
         if self._busy or RcloneManager.stopped_by_user() or not bool(load().get("auto_heal", True)):
             return
+        self._redo_stopped(now)
         mount = str(current_mount() or "")
         rows = (scan or stuckproc.blocked_readers)(mount)
         seen, alive = h["seen"], {}
@@ -279,14 +281,21 @@ class Engine:
             return
         kill = kill or (lambda pid: os.kill(pid, 9))
         helpers = [r for r in hung if r["comm"] in stuckproc.KILLABLE]
+        from . import plexhealth as ph
+        acts = ph.activities() or []
+        scanning = {str(a["section"]) for a in acts if a["type"] in ph.SCAN_TYPES and a.get("section")}
         others = [r for r in hung if r["comm"] not in stuckproc.KILLABLE]
         if helpers:
             mins = int(max(now - alive[key(r)][0] for r in helpers) / 60)
             done, gone = [], set()
+            items = set()
             for r in helpers:
                 if r["pid"] not in gone:
+                    item = r.get("item", stuckproc.item_of(r["pid"]))
                     try:
                         kill(r["pid"])
+                        if item:
+                            items.add(item)
                         gone.add(r["pid"])
                         done.append(r)
                     except OSError:
@@ -295,8 +304,10 @@ class Engine:
             if done:
                 srcs = sorted({stuckproc.source_of(r["file"], mount) for r in done})
                 self.event(f"Mount: {len(done)} Plex background job(s) hung {mins}+ min reading from "
-                           f"{', '.join(srcs)} (source not answering?) - stopped them; Plex retries "
-                           f"those items later. E.g. {os.path.basename(done[0]['file'])}")
+                           f"{', '.join(srcs)} (source not answering?) - stopped them; their items are "
+                           f"refreshed again in {int(REDO_AFTER_S / 60)} min. E.g. "
+                           f"{os.path.basename(done[0]['file'])}")
+                self._plan_redo(now, items=items)
         if others:
             from .plexhealth import sessions
             n = sessions() or 0
@@ -315,8 +326,52 @@ class Engine:
                 alive.pop(key(r), None)
             h["noted"].discard(pids)
             self.event(f"Mount: {what} hung for {int(HUNG_READ_S / 60)}+ min. Nobody watching: "
-                       "resetting the mount")
+                       "resetting the mount (what it stops is started again after)")
             self._reset_mount("remount_hung")
+            self._plan_redo(now, sections=scanning, refresh=True)
+
+    def _plan_redo(self, now: float, sections=(), items=(), refresh: bool = False) -> None:
+        r = self._hung.get("redo") or {"sections": set(), "items": set(), "refresh": False}
+        r["sections"] |= {str(x) for x in sections}
+        r["items"] |= set(items)
+        r["refresh"] = r["refresh"] or refresh
+        r["at"] = now + REDO_AFTER_S
+        self._hung["redo"] = r
+
+    def _redo_stopped(self, now: float) -> None:
+        """Restart what a hang fix stopped (user, 2026-12-16: "the detector should
+        restart the scan if it stopped anything"): scans of the libraries that
+        were scanning, single items whose matcher was killed, and the artwork
+        refresh's current library - each only if it isn't running again anyway."""
+        from . import plexhealth as ph
+        r = self._hung.get("redo")
+        if not r or now < r["at"] or self.health.reconnecting:
+            return
+        acts = ph.activities()
+        if acts is None:                 # Plex not answering yet: next minute
+            return
+        self._hung["redo"] = None
+        running = {str(a["section"]) for a in acts if a["type"] in ph.SCAN_TYPES and a.get("section")}
+        m = ph.refresh_marker()
+        done = []
+        secs = sorted(r["sections"] - running)
+        if secs:
+            ok = ph.issue_refresh(secs, force=False)["sections"]
+            if ok:
+                done.append("scan of " + ", ".join(ph.library_name(m or {}, k) for k in ok))
+        if r["items"]:
+            n = ph.refresh_items(sorted(r["items"]))
+            if n:
+                done.append(f"metadata of {n} item(s)")
+        if (r["refresh"] and m and not m.get("paused") and m.get("sections")
+                and not ph.metadata_active(acts)):
+            cur = str(m["sections"][0])
+            if ph.issue_refresh([cur], force=True)["sections"]:
+                m.update(issued=time.time(), quiet_since=None)
+                ph.save_refresh_marker(m)
+                done.append(f"artwork refresh of {ph.library_name(m, cur)}")
+        if done:
+            self.event("After the hang fix: started again - " + "; ".join(done))
 
     def _reset_mount(self, name: str) -> None:
         """Release every read stuck on the mount and mount again (background)."""
