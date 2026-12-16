@@ -365,11 +365,11 @@ class Engine:
                 done.append(f"metadata of {n} item(s)")
         if (r["refresh"] and m and not m.get("paused") and m.get("sections")
                 and not ph.metadata_active(acts)):
-            cur = str(m["sections"][0])
-            if ph.issue_refresh([cur], force=True)["sections"]:
+            cur = ph.batch(m)
+            if ph.issue_refresh(cur, force=True)["sections"]:
                 m.update(issued=time.time(), quiet_since=None)
                 ph.save_refresh_marker(m)
-                done.append(f"artwork refresh of {ph.library_name(m, cur)}")
+                done.append(f"artwork refresh of {ph.batch_names(m, cur)}")
         if done:
             self.event("After the hang fix: started again - " + "; ".join(done))
 
@@ -811,46 +811,47 @@ class Engine:
             free = watching == 0 or (_refresh_while_watching() and watching is not None)
             if (free and st["mount"]["healthy"] and heavy
                     and wall >= float(m.get("hold_until", 0))):
-                cur = str(m.get("sections", ["?"])[0])
-                r = ph.issue_refresh([cur], force=True)
+                cur = ph.batch(m)
+                r = ph.issue_refresh(cur, force=True)
                 m.update(paused=False, issued=wall, quiet_since=None, hold_until=0)
                 self.event(f"{'Nobody watching' if not watching else 'Pause over'} - continued the paused metadata/artwork refresh with "
-                           f"{ph.library_name(m, cur)} ({_left(m)}; {r['msg']})")
+                           f"{ph.batch_names(m, cur)} ({_left(m)}; {r['msg']})")
             ph.save_refresh_marker(m)
             return
         restarted = self._plex_back or _plex_started_after(float(m.get("issued", 0)))
         if restarted and st["mount"]["healthy"]:
-            cur = str(m.get("sections", ["?"])[0])
-            r = ph.issue_refresh([cur], force=True)
+            cur = ph.batch(m)
+            r = ph.issue_refresh(cur, force=True)
             m.update(issued=wall, quiet_since=None, resumes=int(m.get("resumes", 0)) + 1)
             self._plex_back = False
             self.event(f"Plex restarted - resumed the metadata/artwork refresh with "
-                       f"{ph.library_name(m, cur)} ({_left(m)}; {r['msg']})")
+                       f"{ph.batch_names(m, cur)} ({_left(m)}; {r['msg']})")
         elif ph.metadata_active(acts):
             m["quiet_since"] = None
         else:
             m["quiet_since"] = m.get("quiet_since") or wall
             if wall - float(m["quiet_since"]) >= REFRESH_DONE_QUIET_S:
-                cur = str(m.get("sections", ["?"])[0])
+                cur = ph.batch(m)
                 if float(m.get("cancel_tried", 0)) >= float(m.get("issued", 0)):
                     # a pause Plex answered too slowly to confirm did go through (00:19 and
                     # 15:27 on 2026-12-15): quiet means paused, not finished
                     m.update(paused=True, quiet_since=None, hold_until=0)
-                    self.event(f"Metadata/artwork refresh of {ph.library_name(m, cur)} was stopped by a "
+                    self.event(f"Metadata/artwork refresh of {ph.batch_names(m, cur)} was stopped by a "
                                "pause Plex confirmed late - it continues when nobody is watching")
                 else:
-                    secs = [str(k) for k in m.get("sections", [])][1:]
-                    m["done"] = list(m.get("done", [])) + [cur]
+                    secs = [str(k) for k in m.get("sections", []) if str(k) not in cur]
+                    m["done"] = list(m.get("done", [])) + cur
                     m["sections"] = secs
                     if not secs:
                         ph.save_refresh_marker(None)
-                        self.event(f"Metadata/artwork refresh finished ({ph.library_name(m, cur)} was the "
+                        self.event(f"Metadata/artwork refresh finished ({ph.batch_names(m, cur)} were the "
                                    f"last of {len(m['done'])} libraries)")
                         return
-                    r = ph.issue_refresh([secs[0]], force=True)
+                    nxt = ph.batch(m)
+                    r = ph.issue_refresh(nxt, force=True)
                     m.update(issued=wall, quiet_since=None)
-                    self.event(f"Metadata/artwork refresh: {ph.library_name(m, cur)} done - now "
-                               f"{ph.library_name(m, secs[0])} ({_left(m)}; {r['msg']})")
+                    self.event(f"Metadata/artwork refresh: {ph.batch_names(m, cur)} done - now "
+                               f"{ph.batch_names(m, nxt)} ({_left(m)}; {r['msg']})")
         ph.save_refresh_marker(m)
 
     def _drain_queue(self, acts: list, watching: int | None, heavy: bool) -> None:

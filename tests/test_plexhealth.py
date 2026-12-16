@@ -202,6 +202,7 @@ def test_stuck_scan_reported_once(sandbox):
 
 
 def test_refresh_resumed_after_restart_then_finishes(sandbox, monkeypatch):
+    monkeypatch.setattr(ph, "parallel", lambda: 1)               # one library at a time
     issued = []
     monkeypatch.setattr(ph, "issue_refresh",
                         lambda secs, force: issued.append((tuple(secs), force)) or
@@ -261,13 +262,51 @@ def test_cancel_attempt_is_remembered_even_when_it_times_out(sandbox, monkeypatc
 
 
 def test_start_refreshes_one_library_at_a_time(sandbox, monkeypatch):
+    monkeypatch.setattr(ph, "parallel", lambda: 1)
     issued = []
     monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append((tuple(secs), force)) or
                         {"ok": secs != ["7"], "sections": [] if secs == ["7"] else secs, "msg": "ok"})
     r = ph.start_metadata_refresh(["7", "16", "1"], {"16": "Dhallywood"})
     m = ph.refresh_marker()
     assert issued == [(("7",), True), (("16",), True)]       # 7 unreachable -> skipped
-    assert m["sections"] == ["16", "1"] and m["done"] == [] and "first: Dhallywood" in r["msg"]
+    assert m["sections"] == ["16", "1"] and m["done"] == [] and "now: Dhallywood" in r["msg"]
+
+
+def test_start_refreshes_three_libraries_at_once_by_default(sandbox, monkeypatch):
+    issued = []
+    monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append(tuple(secs)) or
+                        {"ok": True, "sections": secs, "msg": "ok"})
+    assert ph.parallel() == 3
+    r = ph.start_metadata_refresh(["16", "18", "7", "17", "2"], {"16": "Dhallywood"})
+    assert issued == [("16",), ("18",), ("7",)] and r["sections"] == ["16", "18", "7"]
+    assert ph.batch(ph.refresh_marker()) == ["16", "18", "7"] and "3 at a time" in r["msg"]
+
+
+def test_a_finished_set_moves_on_to_the_next_set(sandbox, monkeypatch):
+    issued = []
+    monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append(tuple(secs)) or
+                        {"ok": True, "sections": secs, "msg": "ok"})
+    monkeypatch.setattr(eng_mod, "_plex_started_after", lambda t: False)
+    e, ev, _ = make_engine()
+    t0 = time.time()
+    ph.save_refresh_marker({"sections": ["16", "18", "7", "17", "2"], "done": [], "requested": t0,
+                            "issued": t0 - 2000, "quiet_since": t0 - 1000, "resumes": 0})
+    e._refresh_resume([], ST)
+    m = ph.refresh_marker()
+    assert issued == [("17", "2")] and m["done"] == ["16", "18", "7"] and m["sections"] == ["17", "2"]
+    assert "library 16, library 18, library 7 done - now library 17, library 2" in ev[-1]
+    m["quiet_since"] = time.time() - 1000
+    ph.save_refresh_marker(m)
+    e._refresh_resume([], ST)
+    assert ph.refresh_marker() is None and "finished" in ev[-1]
+
+
+def test_refresh_parallel_setting(sandbox, monkeypatch):
+    from app import config
+    for v, n in (("1", 1), ("4", 4), ("all", 10**6)):
+        monkeypatch.setattr(config, "load", lambda *a, v=v, **k: {"refresh_parallel": v})
+        assert ph.parallel() == n
+
 
 
 def test_refresh_not_resumed_while_mount_down(sandbox, monkeypatch):
@@ -367,6 +406,7 @@ def _guard_env(monkeypatch, hour):
 
 
 def test_blocked_writes_pause_the_refresh_until_quiet_hours(sandbox, monkeypatch):
+    monkeypatch.setattr(ph, "parallel", lambda: 1)               # one library at a time
     calls = _guard_env(monkeypatch, hour=21)
     ph.save_refresh_marker({"sections": ["1", "9"], "requested": time.time(), "issued": time.time(),
                             "quiet_since": None, "resumes": 0})
@@ -634,6 +674,7 @@ def test_refresh_keeps_running_while_watching_by_default(sandbox, monkeypatch):
 
 
 def test_paused_refresh_continues_while_watching_after_the_hold(sandbox, monkeypatch):
+    monkeypatch.setattr(ph, "parallel", lambda: 1)               # one library at a time
     issued = []
     monkeypatch.setattr(ph, "issue_refresh", lambda secs, force: issued.append(tuple(secs)) or
                         {"ok": True, "sections": secs, "msg": "ok"})

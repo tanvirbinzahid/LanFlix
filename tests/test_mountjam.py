@@ -329,6 +329,7 @@ def test_hung_thread_inside_a_streaming_plex_is_seen(monkeypatch):
 def test_after_a_hang_fix_what_it_stopped_is_started_again(monkeypatch, tmp_path):
     E, e, resets, killed = _hung_engine(monkeypatch, viewers=0)
     from app import plexhealth as ph
+    monkeypatch.setattr(ph, "parallel", lambda: 1)
     acts = {"now": [{"type": "library.update.section", "title": "Scanning Kolkata Bangla Movies",
                      "section": "7"}]}
     monkeypatch.setattr(ph, "activities", lambda: acts["now"])

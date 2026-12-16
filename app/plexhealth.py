@@ -542,32 +542,53 @@ def refresh_items(ids) -> int:
     return n
 
 
-def start_metadata_refresh(sections: list[str], names: dict | None = None) -> dict:
-    """Refresh all metadata (re-fetch artwork) ONE LIBRARY AT A TIME and remember
-    it, so the engine re-issues it if Plex restarts before it finishes.
+def parallel() -> int:
+    """How many libraries the refresh works on at once (setting refresh_parallel)."""
+    from .config import load
+    v = str(load().get("refresh_parallel", "3"))
+    return 10**6 if v == "all" else max(1, int(v) if v.isdigit() else 3)
 
-    One at a time because a pause (someone watching, busy database) cancels the
-    work and Plex can't resume it: re-issuing all libraries restarted the first
-    ones every time and the last ones were never reached (2026-12-15). Now a
-    pause only repeats the current library; marker["sections"][0] is the one
+
+def batch(m: dict) -> list[str]:
+    """The libraries running now: the first refresh_parallel of marker["sections"]."""
+    return [str(k) for k in m.get("sections", [])][:parallel()]
+
+
+def start_metadata_refresh(sections: list[str], names: dict | None = None) -> dict:
+    """Refresh all metadata (re-fetch artwork) a FEW LIBRARIES AT A TIME
+    (refresh_parallel, default 3) and remember it, so the engine re-issues it
+    if Plex restarts before it finishes.
+
+    Not all at once because a pause (someone watching, busy database) cancels
+    the work and Plex can't resume it: re-issuing all libraries restarted the
+    first ones every time and the last ones were never reached (2026-12-15).
+    Now a pause only repeats the running set; marker["sections"][:n] are
     running, the rest wait, finished ones move to marker["done"]."""
-    todo = [str(k) for k in sections]
-    while todo:
-        r = issue_refresh([todo[0]], force=True)
-        if r["sections"]:
-            now = time.time()
-            save_refresh_marker({"sections": todo, "done": [], "names": names or {},
-                                 "requested": now, "issued": now, "quiet_since": None,
-                                 "resumes": 0})
-            r["msg"] = (f"refresh (all metadata) started for {len(todo)} libraries, one at a time"
-                        f" (first: {library_name({'names': names or {}}, todo[0])})")
-            return r
-        todo.pop(0)                         # library gone/unreachable: try the next
-    return {"ok": False, "sections": [], "msg": "refresh could not be started for any library"}
+    names = names or {}
+    ok, rest = [], []
+    for k in (str(x) for x in sections):
+        if len(ok) >= parallel():
+            rest.append(k)
+        elif issue_refresh([k], force=True)["sections"]:
+            ok.append(k)                     # a library Plex refuses (gone) is dropped
+    if not ok:
+        return {"ok": False, "sections": [], "msg": "refresh could not be started for any library"}
+    todo = ok + rest
+    now = time.time()
+    save_refresh_marker({"sections": todo, "done": [], "names": names, "requested": now, "issued": now,
+                         "quiet_since": None, "resumes": 0})
+    m = {"names": names}
+    return {"ok": True, "sections": ok,
+            "msg": (f"refresh (all metadata) started for {len(todo)} libraries, {len(ok)} at a time"
+                    f" (now: {', '.join(library_name(m, k) for k in ok)})")}
 
 
 def library_name(m: dict, key: str) -> str:
     return (m.get("names") or {}).get(str(key)) or f"library {key}"
+
+
+def batch_names(m: dict, keys=None) -> str:
+    return ", ".join(library_name(m, k) for k in (batch(m) if keys is None else keys))
 
 
 # ── system pressure (Linux) ──────────────────────────────────────────────
