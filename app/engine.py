@@ -91,6 +91,9 @@ HUNG_READ_S = (600.0) * _S                # one Plex process blocked on the moun
                                           # for this long = hung (a dead source server)
 HUNG_CHECK_S = (60.0) * _S
 REDO_AFTER_S = (120.0) * _S               # after a hang fix: restart what it stopped this much later
+REDO_ONCE_S = (86400.0) * _S              # ...but an item at most once a day (a dead file hangs again)
+ART_CHECK_S = (300.0) * _S                # artwork download: is the worker alive?
+ART_DAILY_S = (86400.0) * _S              # and look for new gaps this often
 CANCEL_RETRY_S = (60.0) * _S              # a cancel Plex didn't answer is retried this soon
 FS_CHECK_S = (600.0) * _S                 # kernel log scan for disk/filesystem errors
 FS_NOTE_S = (3600.0) * _S                 # repeat a storage warning at most hourly
@@ -155,7 +158,8 @@ class Engine:
         self._fs = {"next": 0.0, "note": None, "seen": 0, "last": None}
         self._sched = {"next": 0.0, "waiting": None}
         self._stuck = {"since": None, "next": 0.0, "last": -1e18, "noted": False}
-        self._hung = {"seen": {}, "next": 0.0, "noted": set(), "redo": None}
+        self._hung = {"seen": {}, "next": 0.0, "noted": set(), "redo": None, "redone": {}}
+        self._art = {"next": 0.0, "respawned": -1e18}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -213,6 +217,7 @@ class Engine:
             self._scheduled_restart()
             self._stuck_reads(st)
             self._hung_readers(st)
+            self._artwork_keeper()
 
     def _stuck_reads(self, st: dict, now: float | None = None) -> None:
         """A smaller jam than JAM_WAITING: >= STUCK_WAITING reads unanswered
@@ -330,6 +335,49 @@ class Engine:
             self._reset_mount("remount_hung")
             self._plan_redo(now, sections=scanning, refresh=True)
 
+    def _artwork_keeper(self, now: float | None = None, wall: float | None = None) -> None:
+        """Keep the missing-artwork download (app/artwork.py) running until it is done,
+        and start a new pass once a day so new items get their pictures too (user,
+        2026-12-18: "the server should periodically refresh")."""
+        from . import artwork as art
+        now = time.monotonic() if now is None else now
+        wall = time.time() if wall is None else wall
+        a = self._art
+        if now < a["next"]:
+            return
+        a["next"] = now + ART_CHECK_S
+        if str(load().get("artwork_auto", "daily")) == "off" or os.name == "nt":
+            return
+        from .plexm import _plex_is_local
+        if not _plex_is_local() or not self._art.get("db_ok", os.path.exists(art.db_path())):
+            return                                    # Plex's database isn't on this machine
+        s = art.load_state()
+        if s and s.get("done"):
+            if not s.get("announced"):
+                s["announced"] = True
+                art.save_state(s)
+                self.event("Artwork download finished - " + art.summary(s))
+            if wall - float(s.get("updated", 0)) < ART_DAILY_S:
+                return
+            s = None                                  # a day later: look for new gaps
+        if s and (art.alive(s.get("pid")) or art.STOP.exists() or s.get("stopped") == "disk full"):
+            return
+        if now - a["respawned"] < 2 * ART_CHECK_S:     # it died again right away: give it time
+            return
+        a["respawned"] = now
+        if s:
+            art.spawn()
+            self.event("Artwork download was not running - started it again where it stopped ("
+                       + art.summary(s) + ")")
+            return
+        from .plexm import PlexManager
+        libs = sorted((lb for lb in PlexManager.libraries(refresh=True) if lb.get("type") in ("movie", "show")),
+                      key=lambda lb: int(lb.get("count") or 0))
+        if not libs:
+            return
+        r = art.start([(str(lb["key"]), lb.get("title") or str(lb["key"]), lb["type"]) for lb in libs])
+        self.event("Artwork check (daily): looking for missing posters/backgrounds - " + r["msg"])
+
     def _plan_redo(self, now: float, sections=(), items=(), refresh: bool = False) -> None:
         r = self._hung.get("redo") or {"sections": set(), "items": set(), "refresh": False}
         r["sections"] |= {str(x) for x in sections}
@@ -359,8 +407,14 @@ class Engine:
             ok = ph.issue_refresh(secs, force=False)["sections"]
             if ok:
                 done.append("scan of " + ", ".join(ph.library_name(m or {}, k) for k in ok))
-        if r["items"]:
-            n = ph.refresh_items(sorted(r["items"]))
+        redone = self._hung.setdefault("redone", {})
+        for k in [k for k, t in redone.items() if now - t > REDO_ONCE_S]:
+            del redone[k]
+        items = sorted(i for i in r["items"] if i not in redone)
+        if items:
+            n = ph.refresh_items(items)
+            for i in items:
+                redone[i] = now
             if n:
                 done.append(f"metadata of {n} item(s)")
         if (r["refresh"] and m and not m.get("paused") and m.get("sections")

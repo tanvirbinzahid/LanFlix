@@ -380,3 +380,101 @@ def test_item_of_reads_the_matcher_command_line(tmp_path):
                                              b"--item\0845015\0--content-type=application/json\0")
     assert stuckproc.item_of(5, proc=str(tmp_path)) == 845015
     assert stuckproc.item_of(6, proc=str(tmp_path)) is None
+
+
+# ── the watcher keeps the artwork download going (2026-12-18) ──────────────
+def _art_engine(monkeypatch, tmp_path, state=None, alive=False, local=True):
+    from app import artwork as art
+    from app import engine as E
+    from app import plexm
+    e = E.Engine.__new__(E.Engine)
+    e._art = {"next": 0.0, "respawned": -1e18, "db_ok": True}
+    e.events = []
+    e.event = e.events.append
+    monkeypatch.setattr(E.os, "name", "posix")
+    monkeypatch.setattr(E, "load", lambda *a, **k: {"artwork_auto": "daily"})
+    monkeypatch.setattr(plexm, "_plex_is_local", lambda: local)
+    monkeypatch.setattr(art, "STATE", tmp_path / "artwork.json")
+    monkeypatch.setattr(art, "STOP", tmp_path / "artwork.stop")
+    monkeypatch.setattr(art, "DATA_DIR", tmp_path)
+    spawned, started = [], []
+    monkeypatch.setattr(art, "spawn", lambda: spawned.append(1) or 4242)
+    monkeypatch.setattr(art, "start", lambda secs: started.append(secs) or {"ok": True, "msg": "started"})
+    monkeypatch.setattr(art, "alive", lambda pid: alive)
+    monkeypatch.setattr(plexm.PlexManager, "libraries", staticmethod(lambda refresh=False: [
+        {"key": "1", "title": "Movies", "type": "movie", "count": 18709},
+        {"key": "16", "title": "Dhallywood", "type": "movie", "count": 168},
+        {"key": "5", "title": "Music", "type": "artist", "count": 3}]))
+    if state is not None:
+        art.save_state(state)
+    return E, e, art, spawned, started
+
+
+def test_dead_artwork_worker_is_started_again_where_it_stopped(monkeypatch, tmp_path):
+    from app import artwork as art0
+    st = art0.new_state([("16", "Dhallywood", "movie")])
+    st.update(pid=999, checked=5000)
+    E, e, art, spawned, started = _art_engine(monkeypatch, tmp_path, st, alive=False)
+    e._artwork_keeper(now=0.0, wall=1e9)
+    assert spawned == [1] and not started and "started it again" in e.events[-1]
+    e._artwork_keeper(now=E.ART_CHECK_S, wall=1e9)          # died again at once: wait, don't loop
+    assert spawned == [1]
+
+
+def test_running_or_stopped_artwork_worker_is_left_alone(monkeypatch, tmp_path):
+    from app import artwork as art0
+    E, e, art, spawned, started = _art_engine(monkeypatch, tmp_path, art0.new_state([]), alive=True)
+    e._artwork_keeper(now=0.0)
+    assert not spawned and not started
+    E, e, art, spawned, started = _art_engine(monkeypatch, tmp_path, art0.new_state([]), alive=False)
+    art.STOP.write_text("x")                                   # the user stopped it
+    e._artwork_keeper(now=0.0)
+    assert not spawned and not started
+
+
+def test_finished_run_is_announced_once_and_redone_daily(monkeypatch, tmp_path):
+    from app import artwork as art0
+    st = art0.new_state([])
+    st.update(done=True, updated=1000.0, fixed=114000)
+    E, e, art, spawned, started = _art_engine(monkeypatch, tmp_path, st)
+    e._artwork_keeper(now=0.0, wall=2000.0)
+    assert "finished" in e.events[-1] and not started
+    e._artwork_keeper(now=E.ART_CHECK_S, wall=3000.0)
+    assert len(e.events) == 1 and not started               # said once
+    e._artwork_keeper(now=2 * E.ART_CHECK_S, wall=1000.0 + E.ART_DAILY_S + 1)
+    assert started and [s[0] for s in started[0]] == ["16", "1"]   # small libraries first, no music
+    assert "daily" in e.events[-1]
+
+
+def test_no_artwork_state_starts_a_first_pass_and_off_does_nothing(monkeypatch, tmp_path):
+    E, e, art, spawned, started = _art_engine(monkeypatch, tmp_path)
+    e._artwork_keeper(now=0.0)
+    assert started
+    E, e, art, spawned, started = _art_engine(monkeypatch, tmp_path)
+    monkeypatch.setattr(E, "load", lambda *a, **k: {"artwork_auto": "off"})
+    e._artwork_keeper(now=0.0)
+    assert not started and not spawned
+
+
+def test_hang_fix_redoes_an_item_at_most_once_a_day(monkeypatch):
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=0)
+    from app import plexhealth as ph
+    items = []
+    monkeypatch.setattr(ph, "refresh_items", lambda ids: items.extend(ids) or len(ids))
+    monkeypatch.setattr(ph, "refresh_marker", lambda: None)
+    for k in range(3):                                      # the same dead file hangs again and again
+        t = k * 700.0
+        e._plan_redo(t, items={845015})
+        e._redo_stopped(t + E.REDO_AFTER_S + 1)
+    assert items == [845015]
+    e._plan_redo(E.REDO_ONCE_S + 5000, items={845015})
+    e._redo_stopped(E.REDO_ONCE_S + 5000 + E.REDO_AFTER_S + 1)
+    assert items == [845015, 845015]                        # next day: once more
+
+
+def test_no_plex_database_here_means_no_artwork_worker(monkeypatch, tmp_path):
+    E, e, art, spawned, started = _art_engine(monkeypatch, tmp_path)
+    del e._art["db_ok"]
+    monkeypatch.setattr(art, "db_path", lambda: str(tmp_path / "nope.db"))
+    e._artwork_keeper(now=0.0)
+    assert not started and not spawned

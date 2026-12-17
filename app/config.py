@@ -102,6 +102,9 @@ DEFAULTS: dict = {
     "refresh_while_watching": "on",
     # how many libraries the artwork/metadata refresh works on at once ("all" = every one)
     "refresh_parallel": "3",
+    # missing posters/backgrounds: "daily" = the watcher keeps the download running until
+    # done and checks for new gaps once a day (app/artwork.py); "off" = only by hand
+    "artwork_auto": "daily",
     # Scheduled restart (see schedule.py): "off", "daily 06:00",
     # "weekly sun,wed 04:30" (several times: "daily 06:00,18:00").
     "restart_schedule": "off",
@@ -155,6 +158,7 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "plex_heavy_hours": {"0-6", "1-7", "2-8", "3-9", "23-7", "any"},
     "refresh_while_watching": {"on", "off"},
     "refresh_parallel": {"1", "2", "3", "4", "all"},
+    "artwork_auto": {"daily", "off"},
     "restart_what": {"all", "plex", "mount"},
     "restart_wait": {"0", "30", "60", "120", "240"},
 }
