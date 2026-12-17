@@ -286,6 +286,41 @@ def plex(a) -> int:
             out(WARN, "this deletes the library section from Plex (not your files). Add --yes.")
             return 1
         return result(PlexManager.remove_library(a.args[0]))
+    if act == "artwork":                        # plex artwork [--start|--stop]
+        from . import artwork as art
+        if getattr(a, "run", False):            # the background worker itself
+            from . import plexhealth as ph
+            st = art.load_state()
+            if not st or st.get("done"):
+                print("artwork: nothing to do")
+                return 0
+            tail = ph.LogTail()
+            tail.read_new()                     # position at the end of Plex's log
+
+            def busy() -> bool:
+                return ph.count_write_blocked(tail.read_new()) > 0
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), "artwork: run starts -", art.summary(st), flush=True)
+            st = art.Filler(st, log=lambda m: print(time.strftime("%Y-%m-%d %H:%M:%S"), m, flush=True),
+                            busy=busy).run()
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), art.summary(st), flush=True)
+            return 0
+        if getattr(a, "stop", False):
+            return result(art.stop())
+        if getattr(a, "start", False):
+            libs = PlexManager.libraries(refresh=True)
+            libs = sorted((lb for lb in libs if lb.get("type") in ("movie", "show")),
+                          key=lambda lb: int(lb.get("count") or 0))     # small libraries finish first
+            secs = [(str(lb["key"]), lb.get("title") or str(lb["key"]), lb.get("type", "")) for lb in libs]
+            if not secs:
+                out(BAD, "no movie/TV libraries (Plex not reachable?)")
+                return 1
+            return result(art.start(secs))
+        st = art.load_state()
+        print("  " + art.summary(st))
+        if st and not st.get("done"):
+            print(c(f"  worker: {'running (pid ' + str(st.get('pid')) + ')' if art.alive(st.get('pid')) else 'not running'}"
+                    f"; log {art.LOG}", "dim"))
+        return 0
     if act == "refresh":                        # plex refresh [KEY…] [--metadata|--pause|--cancel]
         from . import plexhealth as ph
         if a.pause or a.cancel:
