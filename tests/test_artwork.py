@@ -139,3 +139,14 @@ def test_provider_images_reads_plex_choice(monkeypatch):
                                                                    "art": "https://p/bg.jpg"}
     assert seen["url"].endswith("/library/metadata/5f40d767") and seen["tok"] == "tok"
     assert art.provider_images("local://3", "tok") == {}
+
+
+def test_prefer_ipv4_orders_addresses(monkeypatch):
+    import socket
+    fake = [(socket.AF_INET6, 1, 6, "", ("2606::1", 443, 0, 0)), (socket.AF_INET, 1, 6, "", ("1.2.3.4", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: list(fake))
+    art.prefer_ipv4()
+    assert socket.getaddrinfo("x", 443)[0][0] == socket.AF_INET
+    f = socket.getaddrinfo
+    art.prefer_ipv4()                                       # idempotent
+    assert socket.getaddrinfo is f

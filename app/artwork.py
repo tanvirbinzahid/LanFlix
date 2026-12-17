@@ -24,6 +24,10 @@ So this never asks Plex what is missing and never touches the mount:
               or a video frame) are set through Plex instead: PUT
               /library/metadata/<id>/poster?url=..., then unlocked again.
 Items without a plex:// guid get a normal Plex refresh, a few at a time.
+
+IPv4 first: on the phone IPv6 is routed nowhere, and every connection waited
+for the IPv6 attempt to time out (16 pictures: 37 s, 0.26 MB/s; IPv4 first:
+6 s, 1.5 MB/s). The worker process prefers IPv4 addresses (prefer_ipv4()).
 Order: movie, show, season posters; movie and show backgrounds; episode stills.
 Progress (last id per phase) is saved, so a restart continues where it was.
 It pauses while Plex reports a busy database or answers slowly.
@@ -33,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -46,7 +51,7 @@ STATE = DATA_DIR / "artwork.json"
 STOP = DATA_DIR / "artwork.stop"
 LOG = DATA_DIR / "artwork.log"
 BATCH = 200
-WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "12") or 12)   # downloads at once (internet, not Plex)
+WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "16") or 16)   # downloads at once (internet, not Plex)
 MIN_FREE = 3 << 30                # stop when the artwork disk has less free space than this
 POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink posters (slow, see above)
 PLEX_PUTS = 3                     # picture downloads Plex does at once
@@ -69,6 +74,18 @@ PLEX_TYPE = {1: "movie", 2: "show", 3: "show", 4: "show"}      # library kind pe
 def pms_dir() -> str:
     from .plexm import PLEX_DATA
     return str(PLEX_DATA)
+
+
+def prefer_ipv4() -> None:
+    """IPv4 addresses before IPv6 for this process (the worker is its own process)."""
+    if getattr(socket.getaddrinfo, "_ipv4_first", False):
+        return
+    orig = socket.getaddrinfo
+
+    def gai(*a, **k):
+        return sorted(orig(*a, **k), key=lambda x: x[0] != socket.AF_INET)
+    gai._ipv4_first = True          # type: ignore[attr-defined]
+    socket.getaddrinfo = gai
 
 
 # ── state ────────────────────────────────────────────────────────────────
@@ -295,6 +312,7 @@ class Filler:
 
     def run(self) -> dict:
         s = self.s
+        prefer_ipv4()
         s["pid"] = os.getpid()
         save_state(s)
         if self.token is None:
