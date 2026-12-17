@@ -150,3 +150,28 @@ def test_prefer_ipv4_orders_addresses(monkeypatch):
     f = socket.getaddrinfo
     art.prefer_ipv4()                                       # idempotent
     assert socket.getaddrinfo is f
+
+
+def test_failed_items_get_another_pass(sandbox):
+    calls = {}
+
+    def fetch(url):
+        calls[url] = calls.get(url, 0) + 1
+        return None if calls[url] == 1 else b"\xff\xd8\xff" + b"x" * 2000   # 1st try times out
+    written = set()
+    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS),
+                   exists=lambda p: exists(p) or p.replace("\\", "/") in written, token="t", pms="/pms",
+                   free=lambda: 1 << 40, locate=lambda g, t: {"thumb": "https://t/" + g, "art": "https://a/" + g},
+                   fetch=fetch, write=lambda p, d: written.add(p.replace("\\", "/")) or True,
+                   put=lambda *a: True, refresh=lambda rk: True).run()
+    assert s["done"] and s["pass"] == 2 and s["why"] == {"download": s["failed"]}
+    assert "/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/posters/p2" in written
+    assert all(n == 2 for n in calls.values())             # each picture: failed once, then fetched
+
+
+def test_failure_reasons_are_counted(sandbox):
+    f = art.Filler(art.new_state(SECS), log=lambda m: None, token="t", pms="/pms",
+                   locate=lambda g, t: {"error": "lookup"})
+    assert f.fix({"id": 2, "section": "16", "guid": "plex://movie/b", "hash": "bcd",
+                  "url": "metadata://posters/p2"}, 0) == "failed"
+    assert f.s["why"] == {"lookup": 1} and "lookup 1" in art.summary(f.s)

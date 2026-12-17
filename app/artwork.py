@@ -41,6 +41,7 @@ import socket
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -57,6 +58,8 @@ POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink pos
 PLEX_PUTS = 3                     # picture downloads Plex does at once
 FALLBACK_MAX = 2                  # normal Plex refreshes per 30 s (each starts a matcher)
 BUSY_PAUSE_S = 120.0
+PASSES = 3                        # whole run again for what failed (timeouts under load), at most
+TRANSIENT = ("download", "lookup", "write", "plex refused")   # worth another pass; the rest won't change
 PROVIDER = "https://metadata.provider.plex.tv/library/metadata/"
 
 # (field, metadata_type, provider key, Plex endpoint)
@@ -178,11 +181,20 @@ def provider_images(guid: str, token: str, timeout: float = 20) -> dict:
     gid = guid.rsplit("/", 1)[-1]
     req = urllib.request.Request(PROVIDER + urllib.parse.quote(gid),
                                  headers={"X-Plex-Token": token, "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            md = (json.loads(r.read()).get("MediaContainer", {}).get("Metadata") or [{}])[0]
-    except Exception:
-        return {}
+    md = None
+    for attempt in range(2):                         # one retry: timeouts happen under load
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                md = (json.loads(r.read()).get("MediaContainer", {}).get("Metadata") or [{}])[0]
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {}
+            time.sleep(2 + 3 * attempt)
+        except Exception:
+            time.sleep(2 + 3 * attempt)
+    if md is None:
+        return {"error": "lookup"}
     out = {k: md.get(k) for k in ("thumb", "art") if str(md.get(k) or "").startswith("http")}
     for img in md.get("Image") or []:               # fall back to the image list
         t, u = img.get("type"), img.get("url") or ""
@@ -293,22 +305,38 @@ class Filler:
             return True
 
     def fix(self, it: dict, phase: int) -> str:
+        r = self._fix(it, phase)
+        if r.startswith("failed"):
+            reason = r[7:] or "?"
+            with self._fb_lock:
+                why = self.s.setdefault("why", {})
+                why[reason] = why.get(reason, 0) + 1
+                if reason in TRANSIENT:
+                    self.s["pass_failed"] = self.s.get("pass_failed", 0) + 1
+            return "failed"
+        return r
+
+    def _fix(self, it: dict, phase: int) -> str:
         field, mtype, key, endpoint = PHASES[phase]
-        url = self.locate(it["guid"], self.token or "").get(key)
+        found = self.locate(it["guid"], self.token or "")
+        url = found.get(key)
         target = image_file(it.get("url", ""), mtype, it.get("hash", ""), self.pms or pms_dir())
         if url and target:                       # the database names the file: just write it
             shrink = POSTER_SIZE and field == "thumb" and mtype in (1, 2, 3)
             data = self.fetch(resized(url, POSTER_SIZE) if shrink else url)
-            if data and self.write(target, data):
-                return "fixed"
-            return "failed"
+            if not data:
+                return "failed:download"
+            return "fixed" if self.write(target, data) else "failed:write"
         if url:
             with self._puts:
                 if self.put(it["id"], it["section"], mtype, field, endpoint, url):
                     return "fixed"
-        if field == "thumb" and mtype in (1, 2) and not url and self._fallback_ok() and self.refresh(it["id"]):
+            return "failed:plex refused"
+        if found.get("error"):
+            return "failed:lookup"
+        if field == "thumb" and mtype in (1, 2) and self._fallback_ok() and self.refresh(it["id"]):
             return "fallback"
-        return "failed"
+        return "failed:no picture online" if it["guid"].startswith("plex://") else "failed:not matched"
 
     def run(self) -> dict:
         s = self.s
@@ -333,6 +361,13 @@ class Filler:
                     s["stopped"] = "disk full"
                     break
                 if s["phase"] >= len(PHASES):
+                    if s.get("pass_failed", 0) and s.get("pass", 1) < PASSES:
+                        # again from the start: only what is still missing gets work
+                        self.log(f"artwork: pass {s.get('pass', 1)} done, {s['pass_failed']} failed - "
+                                 "one more pass for those")
+                        s.update({"pass": s.get("pass", 1) + 1, "phase": 0, "last_id": 0, "pass_failed": 0})
+                        save_state(s)
+                        continue
                     s["done"] = True
                     break
                 mtype = PHASES[s["phase"]][1]
@@ -434,7 +469,7 @@ def summary(s: dict | None) -> str:
     if not s:
         return "artwork: no run (lanflix plex artwork --start)"
     ph = PHASE_NAMES[s["phase"]] if s["phase"] < len(PHASES) else "finished"
-    el = max(1.0, time.time() - float(s.get("started", time.time())))
-    return (f"artwork: {'done' if s['done'] else ph} - checked {s['checked']:,}, already there "
-            f"{s['had']:,}, downloaded {s['fixed']:,}, Plex refresh {s['fallback']:,}, failed "
-            f"{s['failed']:,} ({s['fixed'] / el * 3600:,.0f} downloads/h)")
+    why = ", ".join(f"{k} {v}" for k, v in sorted((s.get("why") or {}).items(), key=lambda x: -x[1]))
+    return (f"artwork: {'done' if s['done'] else ph} (pass {s.get('pass', 1)}) - checked {s['checked']:,}, "
+            f"already there {s['had']:,}, downloaded {s['fixed']:,}, Plex refresh {s['fallback']:,}, "
+            f"failed {s['failed']:,}" + (f" ({why})" if why else ""))
