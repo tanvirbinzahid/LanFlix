@@ -297,8 +297,8 @@ def plex(a) -> int:
             tail = ph.LogTail()
             tail.read_new()                     # position at the end of Plex's log
 
-            def busy() -> bool:
-                return ph.count_write_blocked(tail.read_new()) > 0
+            def busy() -> bool:                 # a stuck database or a Plex that barely answers
+                return ph.count_write_blocked(tail.read_new()) > 0 or art.plex_slow()
             print(time.strftime("%Y-%m-%d %H:%M:%S"), "artwork: run starts -", art.summary(st), flush=True)
             st = art.Filler(st, log=lambda m: print(time.strftime("%Y-%m-%d %H:%M:%S"), m, flush=True),
                             busy=busy).run()

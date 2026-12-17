@@ -1,52 +1,66 @@
-"""Artwork filler: download the posters / backgrounds Plex has lost.
+"""Artwork filler: download the posters / backgrounds / episode stills Plex has lost.
 
-2026-12-18: Plex still listed a poster for ~60 % of the library, but the image
+2026-12-18: Plex still listed a poster for most of the library, but the image
 files were gone (they had lived on a failing SD card). A full "refresh all
 metadata" re-runs Plex's matcher for every item (a separate process that also
-reads the video over the network): measured 0.13 posters/s on the phone,
-~33 h for the library. Each item's image list (/library/metadata/<id>/posters)
-already holds the online addresses (TMDB, Plex, IMDb), and telling Plex
-"use this one" (PUT .../poster?url=...) downloads just that picture: 1.26/s.
+reads the video over the network): 0.13 posters/s on the phone, ~33 h.
 
-So, per item: is the image there? (a header-only request) -> if not, take the
-first online address from the item's list and set it, then unlock the field
-(setting a picture by URL locks it; Plex should stay free to update it).
-Items without an online address get a normal Plex refresh (slow, a few at a
-time). Order: posters of movies, shows, seasons; then backgrounds; then
-episode thumbnails. Progress is saved after every page, so a restart (or the
-watcher relaunching it) continues where it stopped. It pauses while Plex
-reports a busy database, the one thing that breaks playback.
+Asking Plex itself is no good either: a request for a missing poster makes
+Plex look for a poster file in the movie's folder ON THE NETWORK MOUNT (60 s
+each; with a source down the lookups hung and froze every Plex request).
+
+So this never asks Plex what is missing and never touches the mount:
+  1. find   - Plex's database (read-only) says which file each poster is;
+              a missing file on the artwork disk = missing poster
+  2. locate - Plex's online metadata service (metadata.provider.plex.tv)
+              gives Plex's own chosen picture for the item's plex:// guid
+  3. set    - PUT /library/metadata/<id>/poster?url=... makes Plex download
+              just that picture; then the field is unlocked again (setting a
+              picture by URL locks it, and Plex should stay free to update it)
+Items without a plex:// guid get a normal Plex refresh, a few at a time.
+Order: movie, show, season posters; movie and show backgrounds; episode stills.
+Progress (last id per phase) is saved, so a restart continues where it was.
+It pauses while Plex reports a busy database or answers slowly.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import sqlite3
 import threading
 import time
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET  # input is only the LOCAL Plex API (as in plexm.py)
 from concurrent.futures import ThreadPoolExecutor
 
 from .config import DATA_DIR
 
 STATE = DATA_DIR / "artwork.json"
 STOP = DATA_DIR / "artwork.stop"
-PAGE = 200
-WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "6") or 6)
-FALLBACK_MAX = 2                  # normal Plex refreshes in flight (each starts a matcher)
+LOG = DATA_DIR / "artwork.log"
+BATCH = 200
+WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "8") or 8)     # online lookups (not Plex)
+PLEX_PUTS = 3                     # picture downloads Plex does at once
+FALLBACK_MAX = 2                  # normal Plex refreshes per 30 s (each starts a matcher)
 BUSY_PAUSE_S = 120.0
+PROVIDER = "https://metadata.provider.plex.tv/library/metadata/"
 
-# (field, Plex type, image list endpoint, set endpoint) in the order they are done
-PHASES = (("thumb", 1, "posters", "poster"),      # movie posters
-          ("thumb", 2, "posters", "poster"),      # show posters
-          ("thumb", 3, "posters", "poster"),      # season posters
-          ("art", 1, "arts", "art"),              # movie backgrounds
-          ("art", 2, "arts", "art"),              # show backgrounds
-          ("thumb", 4, "posters", "poster"))      # episode thumbnails
+# (field, metadata_type, provider key, Plex endpoint)
+PHASES = (("thumb", 1, "thumb", "poster"),     # movie posters
+          ("thumb", 2, "thumb", "poster"),     # show posters
+          ("thumb", 3, "thumb", "poster"),     # season posters
+          ("art", 1, "art", "art"),            # movie backgrounds
+          ("art", 2, "art", "art"),            # show backgrounds
+          ("thumb", 4, "thumb", "poster"))     # episode stills
 PHASE_NAMES = ("movie posters", "show posters", "season posters", "movie backgrounds",
-               "show backgrounds", "episode thumbnails")
-SECTION_TYPES = {1: "movie", 2: "show", 3: "show", 4: "show"}
+               "show backgrounds", "episode stills")
+PLEX_TYPE = {1: "movie", 2: "show", 3: "show", 4: "show"}      # library kind per metadata type
+
+
+def pms_dir() -> str:
+    from .plexm import PLEX_DATA
+    return str(PLEX_DATA)
 
 
 # ── state ────────────────────────────────────────────────────────────────
@@ -71,101 +85,127 @@ def save_state(s: dict | None) -> None:
 
 
 def new_state(sections: list[tuple[str, str, str]]) -> dict:
-    """sections: [(key, title, type)] - movie and show libraries."""
-    return {"sections": [list(x) for x in sections], "phase": 0, "sec": 0, "offset": 0,
+    """sections: [(key, title, type)] - movie and show libraries, in the order to do them."""
+    return {"sections": [list(x) for x in sections], "phase": 0, "last_id": 0,
             "checked": 0, "had": 0, "fixed": 0, "fallback": 0, "failed": 0, "busy_pauses": 0,
             "started": time.time(), "updated": time.time(), "done": False, "pid": None,
             "per_phase": {}}
 
 
-# ── Plex access ──────────────────────────────────────────────────────────
-def _url(path: str) -> str:
-    from .plexm import _read_token, plex_base_url
-    sep = "&" if "?" in path else "?"
-    return f"{plex_base_url()}{path}{sep}X-Plex-Token={urllib.parse.quote(_read_token() or '')}"
+# ── 1. find: database + artwork disk ─────────────────────────────────────
+def db_path() -> str:
+    return os.path.join(pms_dir(), "Plug-in Support", "Databases", "com.plexapp.plugins.library.db")
 
 
-def image_ok(path: str | None, timeout: float = 20) -> bool:
-    """Does Plex have this image file? Reads only the status line, not the picture."""
-    if not path:
-        return False
+def open_db() -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=30)
+
+
+def image_file(url: str, mtype: int, h: str, pms: str) -> str | None:
+    """Where Plex keeps a 'metadata://posters/<name>' picture of this item."""
+    if not url.startswith("metadata://") or not h:
+        return None
+    kind_name = url[len("metadata://"):]
+    folder = "Movies" if mtype == 1 else "TV Shows"
+    return os.path.join(pms, "Metadata", folder, h[0], h[1:] + ".bundle", "Contents", "_combined", kind_name)
+
+
+def is_missing(url: str | None, mtype: int, h: str, pms: str, exists=os.path.exists) -> bool:
+    url = url or ""
+    if url.startswith(("http://", "https://")):
+        return False                          # served from the web, nothing stored here
+    if url.startswith("metadata://"):
+        f = image_file(url, mtype, h, pms)
+        return not (f and exists(f))
+    if url.startswith("media://"):            # a frame from the video: the agent's poster is better
+        return mtype in (1, 2, 3)
+    return True                               # no picture at all
+
+
+def candidates(con, phase: int, sections: list[str], after_id: int, limit: int = BATCH,
+               pms: str | None = None, exists=os.path.exists) -> tuple[list[dict], int, int]:
+    """Next items of this phase with id > after_id: (missing ones, how many looked at, last id)."""
+    field, mtype, _, _ = PHASES[phase]
+    col = "user_thumb_url" if field == "thumb" else "user_art_url"
+    pms = pms or pms_dir()
+    q = (f"select id, library_section_id, guid, hash, {col} from metadata_items where metadata_type=? "
+         f"and id>? and library_section_id in ({','.join('?' * len(sections))}) order by id limit ?")
+    rows = con.execute(q, (mtype, after_id, *[int(s) for s in sections], limit)).fetchall()
+    out = [{"id": r[0], "section": str(r[1]), "guid": r[2] or "", "url": r[4] or ""}
+           for r in rows if is_missing(r[4], mtype, r[3] or "", pms, exists)]
+    return out, len(rows), (rows[-1][0] if rows else after_id)
+
+
+# ── 2. locate: Plex's online metadata service ────────────────────────────
+def online_token() -> str:
     try:
-        with urllib.request.urlopen(urllib.request.Request(_url(path)), timeout=timeout) as r:
-            return r.status == 200
+        with open(os.path.join(pms_dir(), "Preferences.xml"), encoding="utf-8") as f:
+            m = re.search(r'PlexOnlineToken="([^"]+)"', f.read())
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
+
+
+def provider_images(guid: str, token: str, timeout: float = 20) -> dict:
+    """{'thumb': url, 'art': url} that Plex itself would choose for a plex:// guid."""
+    if not guid.startswith("plex://") or not token:
+        return {}
+    gid = guid.rsplit("/", 1)[-1]
+    req = urllib.request.Request(PROVIDER + urllib.parse.quote(gid),
+                                 headers={"X-Plex-Token": token, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            md = (json.loads(r.read()).get("MediaContainer", {}).get("Metadata") or [{}])[0]
     except Exception:
-        return False
+        return {}
+    out = {k: md.get(k) for k in ("thumb", "art") if str(md.get(k) or "").startswith("http")}
+    for img in md.get("Image") or []:               # fall back to the image list
+        t, u = img.get("type"), img.get("url") or ""
+        if u.startswith("http"):
+            if t in ("coverPoster", "snapshot") and "thumb" not in out:
+                out["thumb"] = u
+            elif t == "background" and "art" not in out:
+                out["art"] = u
+    return out
 
 
-def _xml(path: str, timeout: int = 60):
-    from .plexm import _get
-    r = _get(path, timeout=timeout)
-    if not r or r.get("status") != 200 or not r.get("body"):
-        return None
-    try:
-        return ET.fromstring(r["body"])
-    except ET.ParseError:
-        return None
-
-
-def page(section: str, ptype: int, start: int, size: int = PAGE) -> list[dict] | None:
-    root = _xml(f"/library/sections/{section}/all?type={ptype}"
-                f"&X-Plex-Container-Start={start}&X-Plex-Container-Size={size}")
-    if root is None:
-        return None
-    return [dict(v.attrib) for v in root]
-
-
-def online_images(rk: str, listing: str) -> list[str]:
-    root = _xml(f"/library/metadata/{rk}/{listing}", timeout=30)
-    if root is None:
-        return []
-    return [x.attrib.get("key", "") for x in root if x.attrib.get("key", "").startswith("http")]
-
-
-def set_image(rk: str, section: str, ptype: int, field: str, endpoint: str, url: str) -> bool:
+# ── 3. set ───────────────────────────────────────────────────────────────
+def set_image(rk, section: str, mtype: int, field: str, endpoint: str, url: str) -> bool:
     from .plexm import _request
     r = _request(f"/library/metadata/{rk}/{endpoint}?url=" + urllib.parse.quote(url, safe=""),
                  method="PUT", timeout=60)
     if (r or {}).get("status") != 200:
         return False
-    # setting a picture by URL locks the field; unlock so Plex may still update it
-    _request(f"/library/sections/{section}/all?type={ptype}&id={rk}&{field}.locked=0", method="PUT")
+    _request(f"/library/sections/{section}/all?type={mtype}&id={rk}&{field}.locked=0", method="PUT")
     return True
 
 
-def plex_refresh(rk: str) -> bool:
+def plex_refresh(rk) -> bool:
     from .plexm import _request
     r = _request(f"/library/metadata/{rk}/refresh", method="PUT")
     return (r or {}).get("status") == 200
 
 
-# ── one item ─────────────────────────────────────────────────────────────
-def fix_item(item: dict, section: str, phase: int, fallback_ok) -> str:
-    """'had' | 'fixed' | 'fallback' | 'failed'"""
-    field, ptype, listing, endpoint = PHASES[phase]
-    rk = item.get("ratingKey")
-    if not rk:
-        return "failed"
-    if image_ok(item.get(field)):
-        return "had"
-    urls = online_images(rk, listing)
-    for u in urls[:2]:
-        if set_image(rk, section, ptype, field, endpoint, u):
-            return "fixed"
-    if field == "thumb" and ptype in (1, 2) and fallback_ok() and plex_refresh(rk):
-        return "fallback"
-    return "failed"
+def plex_slow(timeout: float = 10) -> bool:
+    from .plexm import _get
+    t0 = time.time()
+    r = _get("/identity", timeout=int(timeout))
+    return not r or r.get("status") != 200 or time.time() - t0 > timeout * 0.8
 
 
 # ── the run ──────────────────────────────────────────────────────────────
 class Filler:
-    """Runs the phases page by page; call run() in its own process or thread."""
-
-    def __init__(self, state: dict, log=print, busy=None, workers: int = WORKERS,
-                 sleep=time.sleep, fetch_page=page, fix=fix_item):
+    def __init__(self, state: dict, log=print, busy=None, workers: int = WORKERS, sleep=time.sleep,
+                 db=None, locate=None, put=None, refresh=None, exists=os.path.exists, token=None):
         self.s, self.log, self.workers, self.sleep = state, log, workers, sleep
         self.busy = busy or (lambda: False)
-        self.fetch_page, self.fix = fetch_page, fix
+        self.db = db
+        self.locate = locate or provider_images
+        self.put = put or set_image
+        self.refresh = refresh or plex_refresh
+        self.exists = exists
+        self.token = token
+        self._puts = threading.Semaphore(PLEX_PUTS)
         self._fb_lock = threading.Lock()
         self._fb_times: list[float] = []
 
@@ -173,56 +213,71 @@ class Filler:
         with self._fb_lock:
             now = time.time()
             self._fb_times = [t for t in self._fb_times if now - t < 30]
-            if len(self._fb_times) >= FALLBACK_MAX:   # at most 2 matcher starts per 30 s
+            if len(self._fb_times) >= FALLBACK_MAX:
                 return False
             self._fb_times.append(now)
             return True
 
-    def stopped(self) -> bool:
-        return STOP.exists()
+    def fix(self, it: dict, phase: int) -> str:
+        field, mtype, key, endpoint = PHASES[phase]
+        url = self.locate(it["guid"], self.token or "").get(key)
+        if url:
+            with self._puts:
+                if self.put(it["id"], it["section"], mtype, field, endpoint, url):
+                    return "fixed"
+        if field == "thumb" and mtype in (1, 2) and not url and self._fallback_ok() and self.refresh(it["id"]):
+            return "fallback"
+        return "failed"
 
     def run(self) -> dict:
         s = self.s
         s["pid"] = os.getpid()
         save_state(s)
-        while not s["done"]:
-            if self.stopped():
-                self.log("artwork: stopped on request")
-                break
-            if self.busy():
-                s["busy_pauses"] += 1
+        if self.token is None:
+            self.token = online_token()
+        con = self.db or open_db()
+        try:
+            while not s["done"]:
+                if STOP.exists():
+                    self.log("artwork: stopped on request")
+                    break
+                if self.busy():
+                    s["busy_pauses"] += 1
+                    save_state(s)
+                    self.sleep(BUSY_PAUSE_S)
+                    continue
+                if s["phase"] >= len(PHASES):
+                    s["done"] = True
+                    break
+                mtype = PHASES[s["phase"]][1]
+                secs = [x[0] for x in s["sections"] if x[2] == PLEX_TYPE[mtype]]
+                try:
+                    todo, looked, last = candidates(con, s["phase"], secs, s["last_id"], exists=self.exists) \
+                        if secs else ([], 0, s["last_id"])
+                except sqlite3.Error as e:            # Plex writing: try again shortly
+                    self.log(f"artwork: database busy ({e}) - retrying")
+                    self.sleep(10)
+                    continue
+                if not looked:
+                    self._next_phase()
+                    continue
+                with ThreadPoolExecutor(self.workers) as ex:
+                    res = list(ex.map(lambda it: self.fix(it, s["phase"]), todo))
+                pp = s["per_phase"].setdefault(PHASE_NAMES[s["phase"]],
+                                               {"had": 0, "fixed": 0, "fallback": 0, "failed": 0})
+                had = looked - len(todo)
+                s["had"] += had
+                pp["had"] += had
+                for r in res:
+                    s[r] += 1
+                    pp[r] += 1
+                s["checked"] += looked
+                s["last_id"] = last
+                s["updated"] = time.time()
                 save_state(s)
-                self.sleep(BUSY_PAUSE_S)
-                continue
-            if s["phase"] >= len(PHASES):
-                s["done"] = True
-                break
-            field, ptype, _, _ = PHASES[s["phase"]]
-            secs = [x for x in s["sections"] if x[2] == SECTION_TYPES[ptype]]
-            if s["sec"] >= len(secs):
-                self._next_phase()
-                continue
-            key = secs[s["sec"]][0]
-            items = self.fetch_page(key, ptype, s["offset"])
-            if items is None:                     # Plex not answering: try again shortly
-                self.sleep(30)
-                continue
-            if not items:
-                s["sec"] += 1
-                s["offset"] = 0
-                save_state(s)
-                continue
-            with ThreadPoolExecutor(self.workers) as ex:
-                res = list(ex.map(lambda it: self.fix(it, key, s["phase"], self._fallback_ok), items))
-            pp = s["per_phase"].setdefault(PHASE_NAMES[s["phase"]], {"had": 0, "fixed": 0, "fallback": 0,
-                                                                      "failed": 0})
-            for r in res:
-                s[r] += 1
-                pp[r] += 1
-            s["checked"] += len(items)
-            s["offset"] += len(items)
-            s["updated"] = time.time()
-            save_state(s)
+        finally:
+            if self.db is None:
+                con.close()
         s["pid"] = None
         save_state(s)
         return s
@@ -231,11 +286,11 @@ class Filler:
         s = self.s
         self.log(f"artwork: {PHASE_NAMES[s['phase']]} done {s['per_phase'].get(PHASE_NAMES[s['phase']])}")
         s["phase"] += 1
-        s["sec"] = 0
-        s["offset"] = 0
+        s["last_id"] = 0
         save_state(s)
 
 
+# ── control ──────────────────────────────────────────────────────────────
 def alive(pid) -> bool:
     if not pid:
         return False
@@ -244,9 +299,6 @@ def alive(pid) -> bool:
         return True
     except (OSError, ValueError):
         return False
-
-
-LOG = DATA_DIR / "artwork.log"
 
 
 def spawn() -> int:
@@ -268,7 +320,7 @@ def start(sections: list[tuple[str, str, str]]) -> dict:
     s = load_state()
     if s and not s.get("done") and alive(s.get("pid")):
         return {"ok": True, "msg": "already running - " + summary(s)}
-    if not s or s.get("done"):
+    if not s or s.get("done") or "last_id" not in s:
         s = new_state(sections)
         save_state(s)
     pid = spawn()
@@ -281,8 +333,7 @@ def stop() -> dict:
         return {"ok": True, "msg": "no artwork download running"}
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     STOP.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
-    return {"ok": True, "msg": "artwork download stops after the current page (up to a few minutes); "
-                               "--start continues it"}
+    return {"ok": True, "msg": "artwork download stops after the current batch; --start continues it"}
 
 
 def summary(s: dict | None) -> str:
@@ -290,7 +341,6 @@ def summary(s: dict | None) -> str:
         return "artwork: no run (lanflix plex artwork --start)"
     ph = PHASE_NAMES[s["phase"]] if s["phase"] < len(PHASES) else "finished"
     el = max(1.0, time.time() - float(s.get("started", time.time())))
-    rate = (s["fixed"] + s["had"]) / el
     return (f"artwork: {'done' if s['done'] else ph} - checked {s['checked']:,}, already there "
             f"{s['had']:,}, downloaded {s['fixed']:,}, Plex refresh {s['fallback']:,}, failed "
-            f"{s['failed']:,} ({rate:.1f} items/s)")
+            f"{s['failed']:,} ({s['fixed'] / el * 3600:,.0f} downloads/h)")
