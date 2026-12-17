@@ -72,7 +72,7 @@ def test_runs_every_phase_and_sets_only_what_is_missing(sandbox):
     assert "/pms/Metadata/TV Shows/e/fg.bundle/Contents/_combined/posters/p5" in paths
     assert "/pms/Metadata/TV Shows/f/gh.bundle/Contents/_combined/thumbs/t6" in paths
     poster = dict(writes)["/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/posters/p2"]
-    assert b"images.plex.tv/photo?width=1000&height=1500" in poster            # posters resized
+    assert poster.endswith(b"https://t/b.jpg")                                # the original picture
     assert dict(writes)["/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/art/a2"].endswith(b"https://a/b.jpg")
     assert puts == [(8, "thumb", "https://t/c.jpg")]       # only the one without a file name
     assert not any("/a/bc.bundle" in p for p in paths)     # on disk: untouched

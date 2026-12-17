@@ -16,9 +16,10 @@ So this never asks Plex what is missing and never touches the mount:
               gives Plex's own chosen picture for the item's plex:// guid
   3. write  - download it and write it to exactly that file: Plex serves it at
               once, with no Plex request and no database write (playback never
-              waits on this). Posters come resized to 1000x1500 by Plex's image
-              service (~100 KB instead of up to 2 MB); backgrounds and episode
-              stills as they are.
+              waits on this). Pictures are the originals, as Plex itself keeps them
+              (~37 GB for this library). Resizing through images.plex.tv was tried:
+              it redirects and took 4-5 s per picture against 1.3 s for the
+              original, which made the whole run take days.
      set    - items whose database entry has no file name (no picture at all,
               or a video frame) are set through Plex instead: PUT
               /library/metadata/<id>/poster?url=..., then unlocked again.
@@ -47,7 +48,7 @@ LOG = DATA_DIR / "artwork.log"
 BATCH = 200
 WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "12") or 12)   # downloads at once (internet, not Plex)
 MIN_FREE = 3 << 30                # stop when the artwork disk has less free space than this
-POSTER_SIZE = (1000, 1500)
+POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink posters (slow, see above)
 PLEX_PUTS = 3                     # picture downloads Plex does at once
 FALLBACK_MAX = 2                  # normal Plex refreshes per 30 s (each starts a matcher)
 BUSY_PAUSE_S = 120.0
@@ -182,7 +183,7 @@ def resized(url: str, size: tuple[int, int]) -> str:
             + urllib.parse.quote(url, safe=""))
 
 
-def download(url: str, timeout: float = 60) -> bytes | None:
+def download(url: str, timeout: float = 30) -> bytes | None:
     for _ in range(2):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "LANflix"}),
@@ -279,7 +280,8 @@ class Filler:
         url = self.locate(it["guid"], self.token or "").get(key)
         target = image_file(it.get("url", ""), mtype, it.get("hash", ""), self.pms or pms_dir())
         if url and target:                       # the database names the file: just write it
-            data = self.fetch(resized(url, POSTER_SIZE) if field == "thumb" and mtype in (1, 2, 3) else url)
+            shrink = POSTER_SIZE and field == "thumb" and mtype in (1, 2, 3)
+            data = self.fetch(resized(url, POSTER_SIZE) if shrink else url)
             if data and self.write(target, data):
                 return "fixed"
             return "failed"
