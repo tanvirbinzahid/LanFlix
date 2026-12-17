@@ -55,19 +55,29 @@ def test_runs_every_phase_and_sets_only_what_is_missing(sandbox):
     images = {"plex://movie/b": {"thumb": "https://t/b.jpg", "art": "https://a/b.jpg"},
               "plex://season/t": {"thumb": "https://t/t.jpg"}, "plex://episode/e": {"thumb": "https://t/e.jpg"},
               "plex://show/s": {"art": "https://a/s.jpg"}}
+    writes = []
+    rows = ROWS + [(8, 16, 1, "plex://movie/c", "ghi", "", "")]   # no file name: set through Plex
+    images["plex://movie/c"] = {"thumb": "https://t/c.jpg"}
     s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, workers=2,
-                   db=make_db(ROWS), exists=exists, token="tok",
+                   db=make_db(rows), exists=exists, token="tok", pms="/pms", free=lambda: 1 << 40,
                    locate=lambda guid, tok: images.get(guid, {}),
+                   fetch=lambda url: b"\xff\xd8\xff" + url.encode(),
+                   write=lambda path, data: writes.append((path.replace("\\", "/"), data)) or True,
                    put=lambda rk, sec, mt, field, ep, url: puts.append((rk, field, url)) or True,
                    refresh=lambda rk: refreshes.append(rk) or True).run()
     assert s["done"]
-    assert (2, "thumb", "https://t/b.jpg") in puts and (2, "art", "https://a/b.jpg") in puts
-    assert (5, "thumb", "https://t/t.jpg") in puts and (6, "thumb", "https://t/e.jpg") in puts
-    assert (4, "art", "https://a/s.jpg") in puts
-    assert not any(p[0] in (1, 7) for p in puts)           # on disk / other library: untouched
+    paths = [w[0] for w in writes]
+    assert "/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/posters/p2" in paths   # file written
+    assert "/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/art/a2" in paths
+    assert "/pms/Metadata/TV Shows/e/fg.bundle/Contents/_combined/posters/p5" in paths
+    assert "/pms/Metadata/TV Shows/f/gh.bundle/Contents/_combined/thumbs/t6" in paths
+    poster = dict(writes)["/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/posters/p2"]
+    assert b"images.plex.tv/photo?width=1000&height=1500" in poster            # posters resized
+    assert dict(writes)["/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/art/a2"].endswith(b"https://a/b.jpg")
+    assert puts == [(8, "thumb", "https://t/c.jpg")]       # only the one without a file name
+    assert not any("/a/bc.bundle" in p for p in paths)     # on disk: untouched
     assert refreshes == [3]                                 # no plex:// guid: a normal Plex refresh
-    order = [p[0] for p in puts]
-    assert order.index(6) == len(order) - 1                 # episode stills come last
+    assert paths.index("/pms/Metadata/TV Shows/f/gh.bundle/Contents/_combined/thumbs/t6") == len(paths) - 1
 
 
 def test_continues_after_the_last_id(sandbox):
@@ -75,22 +85,36 @@ def test_continues_after_the_last_id(sandbox):
     s = art.new_state(SECS)
     s["last_id"] = 2                                        # movie posters up to id 2 were done
     art.Filler(s, log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS), exists=exists, token="t",
-               locate=lambda g, t: {"thumb": "https://x", "art": "https://y"},
-               put=lambda rk, sec, mt, f, ep, url: puts.append((rk, f)) or True, refresh=lambda rk: True).run()
-    assert (2, "thumb") not in puts and (2, "art") in puts
+               pms="/pms", free=lambda: 1 << 40, locate=lambda g, t: {"thumb": "https://x", "art": "https://y"},
+               fetch=lambda url: b"x" * 2000, write=lambda path, data: puts.append(path.replace("\\", "/")) or True,
+               put=lambda *a: True, refresh=lambda rk: True).run()
+    assert not any(p.endswith("posters/p2") for p in puts) and any(p.endswith("art/a2") for p in puts)
 
 
 def test_pauses_while_plex_is_busy_and_stops_on_request(sandbox):
     sleeps, busy = [], iter([True, True, False])
     art.Filler(art.new_state(SECS), log=lambda m: None, busy=lambda: next(busy, False), sleep=sleeps.append,
-               db=make_db(ROWS), exists=exists, token="t", locate=lambda g, t: {},
-               put=lambda *a: True, refresh=lambda rk: True).run()
+               db=make_db(ROWS), exists=exists, token="t", locate=lambda g, t: {}, pms="/pms",
+               free=lambda: 1 << 40, put=lambda *a: True, refresh=lambda rk: True).run()
     assert sleeps[:2] == [art.BUSY_PAUSE_S, art.BUSY_PAUSE_S] and art.load_state()["busy_pauses"] == 2
     art.STOP.write_text("x")
     s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS),
-                   exists=exists, token="t", locate=lambda g, t: {}, put=lambda *a: True,
-                   refresh=lambda rk: True).run()
+                   exists=exists, token="t", locate=lambda g, t: {}, put=lambda *a: True, pms="/pms",
+                   free=lambda: 1 << 40, refresh=lambda rk: True).run()
     assert not s["done"] and s["checked"] == 0
+
+
+def test_stops_before_the_artwork_disk_is_full(sandbox):
+    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS),
+                   exists=exists, token="t", locate=lambda g, t: {}, put=lambda *a: True, pms="/pms",
+                   free=lambda: 1 << 30, refresh=lambda rk: True).run()
+    assert not s["done"] and s["stopped"] == "disk full" and s["checked"] == 0
+
+
+def test_write_file_is_atomic_and_creates_folders(tmp_path):
+    f = tmp_path / "Metadata" / "Movies" / "b" / "cd.bundle" / "Contents" / "_combined" / "posters" / "p2"
+    assert art.write_file(str(f), b"\xff\xd8\xffdata")
+    assert f.read_bytes() == b"\xff\xd8\xffdata" and not (f.parent / "p2.part").exists()
 
 
 def test_provider_images_reads_plex_choice(monkeypatch):

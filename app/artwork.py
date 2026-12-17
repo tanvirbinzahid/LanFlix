@@ -10,13 +10,18 @@ Plex look for a poster file in the movie's folder ON THE NETWORK MOUNT (60 s
 each; with a source down the lookups hung and froze every Plex request).
 
 So this never asks Plex what is missing and never touches the mount:
-  1. find   - Plex's database (read-only) says which file each poster is;
-              a missing file on the artwork disk = missing poster
+  1. find   - Plex's database (read-only) says which file each picture is;
+              a missing file on the artwork disk = missing picture
   2. locate - Plex's online metadata service (metadata.provider.plex.tv)
               gives Plex's own chosen picture for the item's plex:// guid
-  3. set    - PUT /library/metadata/<id>/poster?url=... makes Plex download
-              just that picture; then the field is unlocked again (setting a
-              picture by URL locks it, and Plex should stay free to update it)
+  3. write  - download it and write it to exactly that file: Plex serves it at
+              once, with no Plex request and no database write (playback never
+              waits on this). Posters come resized to 1000x1500 by Plex's image
+              service (~100 KB instead of up to 2 MB); backgrounds and episode
+              stills as they are.
+     set    - items whose database entry has no file name (no picture at all,
+              or a video frame) are set through Plex instead: PUT
+              /library/metadata/<id>/poster?url=..., then unlocked again.
 Items without a plex:// guid get a normal Plex refresh, a few at a time.
 Order: movie, show, season posters; movie and show backgrounds; episode stills.
 Progress (last id per phase) is saved, so a restart continues where it was.
@@ -40,7 +45,9 @@ STATE = DATA_DIR / "artwork.json"
 STOP = DATA_DIR / "artwork.stop"
 LOG = DATA_DIR / "artwork.log"
 BATCH = 200
-WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "8") or 8)     # online lookups (not Plex)
+WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "12") or 12)   # downloads at once (internet, not Plex)
+MIN_FREE = 3 << 30                # stop when the artwork disk has less free space than this
+POSTER_SIZE = (1000, 1500)
 PLEX_PUTS = 3                     # picture downloads Plex does at once
 FALLBACK_MAX = 2                  # normal Plex refreshes per 30 s (each starts a matcher)
 BUSY_PAUSE_S = 120.0
@@ -131,7 +138,7 @@ def candidates(con, phase: int, sections: list[str], after_id: int, limit: int =
     q = (f"select id, library_section_id, guid, hash, {col} from metadata_items where metadata_type=? "
          f"and id>? and library_section_id in ({','.join('?' * len(sections))}) order by id limit ?")
     rows = con.execute(q, (mtype, after_id, *[int(s) for s in sections], limit)).fetchall()
-    out = [{"id": r[0], "section": str(r[1]), "guid": r[2] or "", "url": r[4] or ""}
+    out = [{"id": r[0], "section": str(r[1]), "guid": r[2] or "", "hash": r[3] or "", "url": r[4] or ""}
            for r in rows if is_missing(r[4], mtype, r[3] or "", pms, exists)]
     return out, len(rows), (rows[-1][0] if rows else after_id)
 
@@ -169,7 +176,51 @@ def provider_images(guid: str, token: str, timeout: float = 20) -> dict:
     return out
 
 
-# ── 3. set ───────────────────────────────────────────────────────────────
+# ── 3. write / set ───────────────────────────────────────────────────────
+def resized(url: str, size: tuple[int, int]) -> str:
+    return (f"https://images.plex.tv/photo?width={size[0]}&height={size[1]}&minSize=1&upscale=0&url="
+            + urllib.parse.quote(url, safe=""))
+
+
+def download(url: str, timeout: float = 60) -> bytes | None:
+    for _ in range(2):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "LANflix"}),
+                                        timeout=timeout) as r:
+                data = r.read()
+            if len(data) > 1000 and data[:3] in (b"\xff\xd8\xff", b"\x89PN", b"RIF", b"GIF"):
+                return data
+        except Exception:
+            time.sleep(2)
+    return None
+
+
+def write_file(path: str, data: bytes) -> bool:
+    """Atomically, with the owner of the item's folder (Plex's user) where ownership exists."""
+    try:
+        d = os.path.dirname(path)
+        made = []
+        p = d
+        while not os.path.isdir(p):
+            made.append(p)
+            p = os.path.dirname(p)
+        os.makedirs(d, exist_ok=True)
+        tmp = path + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        try:                                   # exFAT has no owners: this simply does nothing there
+            st = os.stat(p)
+            for x in made + [path]:
+                os.chown(x, st.st_uid, st.st_gid)
+        except (OSError, AttributeError):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+
 def set_image(rk, section: str, mtype: int, field: str, endpoint: str, url: str) -> bool:
     from .plexm import _request
     r = _request(f"/library/metadata/{rk}/{endpoint}?url=" + urllib.parse.quote(url, safe=""),
@@ -196,7 +247,8 @@ def plex_slow(timeout: float = 10) -> bool:
 # ── the run ──────────────────────────────────────────────────────────────
 class Filler:
     def __init__(self, state: dict, log=print, busy=None, workers: int = WORKERS, sleep=time.sleep,
-                 db=None, locate=None, put=None, refresh=None, exists=os.path.exists, token=None):
+                 db=None, locate=None, put=None, refresh=None, exists=os.path.exists, token=None,
+                 fetch=None, write=None, free=None, pms=None):
         self.s, self.log, self.workers, self.sleep = state, log, workers, sleep
         self.busy = busy or (lambda: False)
         self.db = db
@@ -205,6 +257,10 @@ class Filler:
         self.refresh = refresh or plex_refresh
         self.exists = exists
         self.token = token
+        self.fetch = fetch or download
+        self.write = write or write_file
+        self.pms = pms
+        self.free = free or (lambda: _free_bytes(os.path.join(self.pms or pms_dir(), "Metadata")))
         self._puts = threading.Semaphore(PLEX_PUTS)
         self._fb_lock = threading.Lock()
         self._fb_times: list[float] = []
@@ -221,6 +277,12 @@ class Filler:
     def fix(self, it: dict, phase: int) -> str:
         field, mtype, key, endpoint = PHASES[phase]
         url = self.locate(it["guid"], self.token or "").get(key)
+        target = image_file(it.get("url", ""), mtype, it.get("hash", ""), self.pms or pms_dir())
+        if url and target:                       # the database names the file: just write it
+            data = self.fetch(resized(url, POSTER_SIZE) if field == "thumb" and mtype in (1, 2, 3) else url)
+            if data and self.write(target, data):
+                return "fixed"
+            return "failed"
         if url:
             with self._puts:
                 if self.put(it["id"], it["section"], mtype, field, endpoint, url):
@@ -246,6 +308,10 @@ class Filler:
                     save_state(s)
                     self.sleep(BUSY_PAUSE_S)
                     continue
+                if self.free() < MIN_FREE:
+                    self.log(f"artwork: stopped - less than {MIN_FREE >> 30} GB free on the artwork disk")
+                    s["stopped"] = "disk full"
+                    break
                 if s["phase"] >= len(PHASES):
                     s["done"] = True
                     break
@@ -288,6 +354,14 @@ class Filler:
         s["phase"] += 1
         s["last_id"] = 0
         save_state(s)
+
+
+def _free_bytes(path: str) -> int:
+    try:
+        import shutil
+        return shutil.disk_usage(path).free
+    except OSError:
+        return 1 << 62
 
 
 # ── control ──────────────────────────────────────────────────────────────
