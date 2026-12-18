@@ -175,3 +175,52 @@ def test_failure_reasons_are_counted(sandbox):
     assert f.fix({"id": 2, "section": "16", "guid": "plex://movie/b", "hash": "bcd",
                   "url": "metadata://posters/p2"}, 0) == "failed"
     assert f.s["why"] == {"lookup": 1} and "lookup 1" in art.summary(f.s)
+
+
+def _jpeg(w, h, noise=True):
+    import io
+    import os as _os
+
+    from PIL import Image
+    im = Image.frombytes("RGB", (w, h), _os.urandom(w * h * 3)) if noise else Image.new("RGB", (w, h), "red")
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=95)
+    return b.getvalue()
+
+
+def test_shrink_makes_big_pictures_plex_sized():
+    pytest.importorskip("PIL")
+    import io
+
+    from PIL import Image
+    big = _jpeg(2000, 3000)
+    out = art.shrink(big, (1000, 1500))
+    assert len(out) < len(big) and Image.open(io.BytesIO(out)).size == (1000, 1500)
+    small = _jpeg(300, 450)
+    assert art.shrink(small, (1000, 1500)) == small                 # under the threshold: untouched
+    assert art.shrink(b"x" * 400_000, (1000, 1500)) == b"x" * 400_000   # not a picture: untouched
+    assert art.shrink(big, None) == big
+
+
+def test_shrink_existing_replaces_big_files_and_remembers_where_it_was(tmp_path):
+    pytest.importorskip("PIL")
+    f = art.image_file("metadata://posters/p2", 1, "bcd", str(tmp_path))
+    __import__("os").makedirs(__import__("os").path.dirname(f))
+    big = _jpeg(2000, 3000)
+    open(f, "wb").write(big)
+    con = make_db(ROWS)
+    seen = {}
+    tot = art.shrink_existing(con, str(tmp_path), log=lambda m: None, workers=1,
+                              on_progress=lambda done, t: seen.update(done))
+    assert tot["shrunk"] == 1 and tot["saved"] > 0 and len(open(f, "rb").read()) < len(big)
+    assert seen["thumb/1"] == 2 and seen["art/1"] == 2               # last id per kind (rows with metadata://)
+
+
+def test_full_disk_shrinks_first_then_continues(sandbox):
+    free = iter([1 << 30, 1 << 40])
+    calls = []
+    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS),
+                   exists=exists, token="t", locate=lambda g, t: {}, put=lambda *a: True, pms="/pms",
+                   free=lambda: next(free, 1 << 40), refresh=lambda rk: True,
+                   shrink_all=lambda *a, **k: calls.append(1) or {"files": 5, "shrunk": 3, "saved": 9}).run()
+    assert calls == [1] and s["done"] and s["shrunk"] and "stopped" not in s

@@ -25,6 +25,13 @@ So this never asks Plex what is missing and never touches the mount:
               /library/metadata/<id>/poster?url=..., then unlocked again.
 Items without a plex:// guid get a normal Plex refresh, a few at a time.
 
+Shrink (2026-12-18): originals averaged ~715 KB (posters up to 2000x3000,
+4K backgrounds) and filled the 116 GB card. Each picture is now stored at
+most at the size Plex shows it - posters 1000x1500, backgrounds 1920x1080,
+episode stills 1280x720, JPEG quality 85 (Pillow; skipped if it is missing).
+When the card runs low the worker first shrinks what is already there
+(shrink_existing), then carries on.
+
 IPv4 first: on the phone IPv6 is routed nowhere, and every connection waited
 for the IPv6 attempt to time out (16 pictures: 37 s, 0.26 MB/s; IPv4 first:
 6 s, 1.5 MB/s). The worker process prefers IPv4 addresses (prefer_ipv4()).
@@ -54,6 +61,10 @@ LOG = DATA_DIR / "artwork.log"
 BATCH = 200
 WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "16") or 16)   # downloads at once (internet, not Plex)
 MIN_FREE = 3 << 30                # stop when the artwork disk has less free space than this
+MAX_SIZE = {("thumb", 1): (1000, 1500), ("thumb", 2): (1000, 1500), ("thumb", 3): (1000, 1500),
+            ("art", 1): (1920, 1080), ("art", 2): (1920, 1080), ("thumb", 4): (1280, 720)}
+SHRINK_ABOVE = 250_000            # bytes; smaller files are left exactly as downloaded
+JPEG_QUALITY = 85
 POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink posters (slow, see above)
 PLEX_PUTS = 3                     # picture downloads Plex does at once
 FALLBACK_MAX = 2                  # normal Plex refreshes per 30 s (each starts a matcher)
@@ -251,6 +262,77 @@ def write_file(path: str, data: bytes) -> bool:
 
 
 
+def shrink(data: bytes, box: tuple[int, int] | None, above: int = SHRINK_ABOVE) -> bytes:
+    """The picture at most `box` pixels as JPEG; the original if that is not smaller
+    (or Pillow is missing, or it is not a picture Pillow can read)."""
+    if not box or len(data) <= above:
+        return data
+    try:
+        import io
+
+        from PIL import Image
+        im = Image.open(io.BytesIO(data))
+        if im.format == "JPEG":
+            im.draft("RGB", box)                  # decode at reduced size: much faster
+        im.thumbnail(box, Image.LANCZOS)
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=JPEG_QUALITY, optimize=True)
+        b = out.getvalue()
+        return b if len(b) < len(data) else data
+    except Exception:
+        return data
+
+
+def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int = 4,
+                    above: int = SHRINK_ABOVE, start: dict | None = None, on_progress=None) -> dict:
+    """Shrink big pictures already on the artwork disk, in place. Returns totals.
+    `start`/`on_progress` carry {"<field>/<type>": last id} so a restart continues."""
+    done = dict(start or {})
+    tot = {"files": 0, "shrunk": 0, "saved": 0}
+    lock = threading.Lock()
+
+    def one(f: str, box) -> None:
+        try:
+            size = os.path.getsize(f)
+        except OSError:
+            return
+        if size <= above:
+            return
+        try:
+            with open(f, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            return
+        b = shrink(data, box, above)
+        if len(b) < size and write_file(f, b):
+            with lock:
+                tot["shrunk"] += 1
+                tot["saved"] += size - len(b)
+
+    for (field, mtype), box in MAX_SIZE.items():
+        col = "user_thumb_url" if field == "thumb" else "user_art_url"
+        key = f"{field}/{mtype}"
+        last = int(done.get(key, 0))
+        while not stop():
+            rows = con.execute(f"select id, hash, {col} from metadata_items where metadata_type=? and id>? "
+                               f"and {col} like 'metadata://%' order by id limit 500", (mtype, last)).fetchall()
+            if not rows:
+                break
+            files = [f for f in (image_file(r[2], mtype, r[1] or "", pms) for r in rows) if f]
+            with ThreadPoolExecutor(workers) as ex:
+                list(ex.map(lambda f: one(f, box), files))
+            tot["files"] += len(files)
+            last = rows[-1][0]
+            done[key] = last
+            if on_progress:
+                on_progress(done, tot)
+        log(f"artwork: shrink {key} done - {tot['shrunk']:,} files smaller so far, "
+            f"{tot['saved'] / 1e9:.1f} GB freed")
+    return tot
+
+
 def set_image(rk, section: str, mtype: int, field: str, endpoint: str, url: str) -> bool:
     from .plexm import _request
     r = _request(f"/library/metadata/{rk}/{endpoint}?url=" + urllib.parse.quote(url, safe=""),
@@ -278,7 +360,7 @@ def plex_slow(timeout: float = 10) -> bool:
 class Filler:
     def __init__(self, state: dict, log=print, busy=None, workers: int = WORKERS, sleep=time.sleep,
                  db=None, locate=None, put=None, refresh=None, exists=os.path.exists, token=None,
-                 fetch=None, write=None, free=None, pms=None):
+                 fetch=None, write=None, free=None, pms=None, shrink_fn=None, shrink_all=None):
         self.s, self.log, self.workers, self.sleep = state, log, workers, sleep
         self.busy = busy or (lambda: False)
         self.db = db
@@ -290,6 +372,8 @@ class Filler:
         self.fetch = fetch or download
         self.write = write or write_file
         self.pms = pms
+        self.shrink = shrink_fn or shrink
+        self.shrink_all = shrink_all or shrink_existing
         self.free = free or (lambda: _free_bytes(os.path.join(self.pms or pms_dir(), "Metadata")))
         self._puts = threading.Semaphore(PLEX_PUTS)
         self._fb_lock = threading.Lock()
@@ -326,6 +410,7 @@ class Filler:
             data = self.fetch(resized(url, POSTER_SIZE) if shrink else url)
             if not data:
                 return "failed:download"
+            data = self.shrink(data, MAX_SIZE.get((field, mtype)))
             return "fixed" if self.write(target, data) else "failed:write"
         if url:
             with self._puts:
@@ -342,6 +427,7 @@ class Filler:
         s = self.s
         prefer_ipv4()
         s["pid"] = os.getpid()
+        s.pop("stopped", None)
         save_state(s)
         if self.token is None:
             self.token = online_token()
@@ -357,6 +443,20 @@ class Filler:
                     self.sleep(BUSY_PAUSE_S)
                     continue
                 if self.free() < MIN_FREE:
+                    if not s.get("shrunk"):
+                        self.log("artwork: disk nearly full - shrinking the pictures already there first")
+
+                        def prog(done, tot):
+                            s["shrink_at"], s["shrink_tot"] = done, tot
+                            save_state(s)
+                        tot = self.shrink_all(con, self.pms or pms_dir(), log=self.log, stop=STOP.exists,
+                                              start=s.get("shrink_at"), on_progress=prog)
+                        if STOP.exists():
+                            continue
+                        s["shrunk"] = True
+                        s["shrink_tot"] = tot
+                        save_state(s)
+                        continue
                     self.log(f"artwork: stopped - less than {MIN_FREE >> 30} GB free on the artwork disk")
                     s["stopped"] = "disk full"
                     break
@@ -470,6 +570,9 @@ def summary(s: dict | None) -> str:
         return "artwork: no run (lanflix plex artwork --start)"
     ph = PHASE_NAMES[s["phase"]] if s["phase"] < len(PHASES) else "finished"
     why = ", ".join(f"{k} {v}" for k, v in sorted((s.get("why") or {}).items(), key=lambda x: -x[1]))
+    sh = s.get("shrink_tot") or {}
+    if sh and not s.get("shrunk"):
+        ph = f"shrinking existing pictures ({sh.get('shrunk', 0):,} so far, {sh.get('saved', 0) / 1e9:.1f} GB freed)"
     return (f"artwork: {'done' if s['done'] else ph} (pass {s.get('pass', 1)}) - checked {s['checked']:,}, "
             f"already there {s['had']:,}, downloaded {s['fixed']:,}, Plex refresh {s['fallback']:,}, "
             f"failed {s['failed']:,}" + (f" ({why})" if why else ""))
