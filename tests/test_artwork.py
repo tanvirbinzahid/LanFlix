@@ -256,3 +256,9 @@ def test_start_continues_a_saved_run_without_plex_and_reshrink_resets(sandbox, m
     assert art.resumable() and art.start(None, reshrink=True)["ok"]
     s = art.load_state()
     assert "shrunk" not in s and "shrink_at" not in s and s["sections"] == [list(x) for x in SECS]
+
+
+def test_lower_quality_is_smaller():
+    pytest.importorskip("PIL")
+    big = _jpeg(2000, 3000)
+    assert len(art.shrink(big, (1000, 1500), q=70)) < len(art.shrink(big, (1000, 1500), q=85))

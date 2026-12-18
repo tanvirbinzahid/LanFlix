@@ -28,7 +28,8 @@ Items without a plex:// guid get a normal Plex refresh, a few at a time.
 Shrink (2026-12-18): originals averaged ~715 KB (posters up to 2000x3000,
 4K backgrounds) and filled the 116 GB card. Each picture is now stored at
 most at the size Plex shows it - posters 1000x1500, backgrounds 1920x1080,
-episode stills 1280x720, JPEG quality 85 (Pillow; skipped if it is missing).
+episode stills 1280x720, JPEG quality 70 (setting artwork_quality; measured on
+real posters: original 924 KB, q85 292 KB, q70 198 KB; Pillow, skipped if missing).
 When the card runs low the worker first shrinks what is already there
 (shrink_existing), then carries on.
 
@@ -64,7 +65,7 @@ MIN_FREE = 3 << 30                # stop when the artwork disk has less free spa
 MAX_SIZE = {("thumb", 1): (1000, 1500), ("thumb", 2): (1000, 1500), ("thumb", 3): (1000, 1500),
             ("art", 1): (1920, 1080), ("art", 2): (1920, 1080), ("thumb", 4): (1280, 720)}
 SHRINK_ABOVE = 250_000            # bytes; smaller files are left exactly as downloaded
-JPEG_QUALITY = 85
+JPEG_QUALITY = 70                 # default; the artwork_quality setting wins (quality())
 POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink posters (slow, see above)
 PLEX_PUTS = 3                     # picture downloads Plex does at once
 FALLBACK_MAX = 2                  # normal Plex refreshes per 30 s (each starts a matcher)
@@ -262,7 +263,15 @@ def write_file(path: str, data: bytes) -> bool:
 
 
 
-def shrink(data: bytes, box: tuple[int, int] | None, above: int = SHRINK_ABOVE) -> bytes:
+def quality() -> int:
+    try:
+        from .config import load
+        return int(load().get("artwork_quality", JPEG_QUALITY))
+    except Exception:
+        return JPEG_QUALITY
+
+
+def shrink(data: bytes, box: tuple[int, int] | None, above: int = SHRINK_ABOVE, q: int | None = None) -> bytes:
     """The picture at most `box` pixels as JPEG; the original if that is not smaller
     (or Pillow is missing, or it is not a picture Pillow can read)."""
     if not box or len(data) <= above:
@@ -278,7 +287,7 @@ def shrink(data: bytes, box: tuple[int, int] | None, above: int = SHRINK_ABOVE) 
         if im.mode not in ("RGB", "L"):
             im = im.convert("RGB")
         out = io.BytesIO()
-        im.save(out, "JPEG", quality=JPEG_QUALITY, optimize=True)
+        im.save(out, "JPEG", quality=q or quality(), optimize=True)
         b = out.getvalue()
         return b if len(b) < len(data) else data
     except Exception:
@@ -287,6 +296,7 @@ def shrink(data: bytes, box: tuple[int, int] | None, above: int = SHRINK_ABOVE) 
 
 def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int = 4,
                     above: int = SHRINK_ABOVE, start: dict | None = None, on_progress=None) -> dict:
+    q = quality()
     """Shrink big pictures already on the artwork disk, in place. Returns totals.
     `start`/`on_progress` carry {"<field>/<type>": last id} so a restart continues."""
     done = dict(start or {})
@@ -305,7 +315,7 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
                 data = fh.read()
         except OSError:
             return
-        b = shrink(data, box, above)
+        b = shrink(data, box, above, q)
         if len(b) < size and write_file(f, b):
             with lock:
                 tot["shrunk"] += 1
