@@ -105,6 +105,9 @@ DEFAULTS: dict = {
     # missing posters/backgrounds: "daily" = the watcher keeps the download running until
     # done and checks for new gaps once a day (app/artwork.py); "off" = only by hand
     "artwork_auto": "daily",
+    # store posters/backgrounds at the size Plex shows them (JPEG q85) instead of the
+    # multi-MB originals: ~3-5x less disk, mostly matters on a phone/SD card
+    "artwork_compress": "on",
     # Scheduled restart (see schedule.py): "off", "daily 06:00",
     # "weekly sun,wed 04:30" (several times: "daily 06:00,18:00").
     "restart_schedule": "off",
@@ -159,6 +162,7 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "refresh_while_watching": {"on", "off"},
     "refresh_parallel": {"1", "2", "3", "4", "all"},
     "artwork_auto": {"daily", "off"},
+    "artwork_compress": {"on", "off"},
     "restart_what": {"all", "plex", "mount"},
     "restart_wait": {"0", "30", "60", "120", "240"},
 }

@@ -306,7 +306,9 @@ def plex(a) -> int:
             return 0
         if getattr(a, "stop", False):
             return result(art.stop())
-        if getattr(a, "start", False):
+        if getattr(a, "start", False) or getattr(a, "shrink", False):
+            if art.resumable():                 # continue the saved run: Plex needn't answer
+                return result(art.start(None, reshrink=getattr(a, "shrink", False)))
             libs = PlexManager.libraries(refresh=True)
             libs = sorted((lb for lb in libs if lb.get("type") in ("movie", "show")),
                           key=lambda lb: int(lb.get("count") or 0))     # small libraries finish first
@@ -314,7 +316,7 @@ def plex(a) -> int:
             if not secs:
                 out(BAD, "no movie/TV libraries (Plex not reachable?)")
                 return 1
-            return result(art.start(secs))
+            return result(art.start(secs, reshrink=getattr(a, "shrink", False)))
         st = art.load_state()
         print("  " + art.summary(st))
         if st and not st.get("done"):

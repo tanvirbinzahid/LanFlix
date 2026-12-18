@@ -360,7 +360,8 @@ def plex_slow(timeout: float = 10) -> bool:
 class Filler:
     def __init__(self, state: dict, log=print, busy=None, workers: int = WORKERS, sleep=time.sleep,
                  db=None, locate=None, put=None, refresh=None, exists=os.path.exists, token=None,
-                 fetch=None, write=None, free=None, pms=None, shrink_fn=None, shrink_all=None):
+                 fetch=None, write=None, free=None, pms=None, shrink_fn=None, shrink_all=None,
+                 compress: bool | None = None):
         self.s, self.log, self.workers, self.sleep = state, log, workers, sleep
         self.busy = busy or (lambda: False)
         self.db = db
@@ -372,7 +373,8 @@ class Filler:
         self.fetch = fetch or download
         self.write = write or write_file
         self.pms = pms
-        self.shrink = shrink_fn or shrink
+        self.compress = compress_enabled() if compress is None else compress
+        self.shrink = shrink_fn or (shrink if self.compress else (lambda data, box: data))
         self.shrink_all = shrink_all or shrink_existing
         self.free = free or (lambda: _free_bytes(os.path.join(self.pms or pms_dir(), "Metadata")))
         self._puts = threading.Semaphore(PLEX_PUTS)
@@ -442,21 +444,23 @@ class Filler:
                     save_state(s)
                     self.sleep(BUSY_PAUSE_S)
                     continue
-                if self.free() < MIN_FREE:
-                    if not s.get("shrunk"):
-                        self.log("artwork: disk nearly full - shrinking the pictures already there first")
+                low = self.free() < MIN_FREE
+                if (low or self.compress) and not s.get("shrunk"):
+                    self.log("artwork: disk nearly full - shrinking the pictures already there first" if low
+                             else "artwork: compressing the pictures already there first")
 
-                        def prog(done, tot):
-                            s["shrink_at"], s["shrink_tot"] = done, tot
-                            save_state(s)
-                        tot = self.shrink_all(con, self.pms or pms_dir(), log=self.log, stop=STOP.exists,
-                                              start=s.get("shrink_at"), on_progress=prog)
-                        if STOP.exists():
-                            continue
-                        s["shrunk"] = True
-                        s["shrink_tot"] = tot
+                    def prog(done, tot):
+                        s["shrink_at"], s["shrink_tot"] = done, tot
                         save_state(s)
+                    tot = self.shrink_all(con, self.pms or pms_dir(), log=self.log, stop=STOP.exists,
+                                          start=s.get("shrink_at"), on_progress=prog)
+                    if STOP.exists():
                         continue
+                    s["shrunk"] = True
+                    s["shrink_tot"] = tot
+                    save_state(s)
+                    continue
+                if low:
                     self.log(f"artwork: stopped - less than {MIN_FREE >> 30} GB free on the artwork disk")
                     s["stopped"] = "disk full"
                     break
@@ -511,6 +515,14 @@ class Filler:
         save_state(s)
 
 
+def compress_enabled() -> bool:
+    try:
+        from .config import load
+        return str(load().get("artwork_compress", "on")) != "off"
+    except Exception:
+        return True
+
+
 def _free_bytes(path: str) -> int:
     try:
         import shutil
@@ -543,15 +555,26 @@ def spawn() -> int:
     return p.pid
 
 
-def start(sections: list[tuple[str, str, str]]) -> dict:
-    """Begin (or continue) the download in the background."""
+def resumable() -> bool:
+    s = load_state()
+    return bool(s and not s.get("done") and "last_id" in s)
+
+
+def start(sections: list[tuple[str, str, str]] | None, reshrink: bool = False) -> dict:
+    """Begin (or continue) the download in the background. sections=None: continue the
+    saved run (no need to ask Plex). reshrink: compress what is on disk again first."""
     STOP.unlink(missing_ok=True)
     s = load_state()
     if s and not s.get("done") and alive(s.get("pid")):
         return {"ok": True, "msg": "already running - " + summary(s)}
     if not s or s.get("done") or "last_id" not in s:
+        if sections is None:
+            return {"ok": False, "msg": "no saved run to continue"}
         s = new_state(sections)
-        save_state(s)
+    if reshrink:
+        for k in ("shrunk", "shrink_at", "shrink_tot"):
+            s.pop(k, None)
+    save_state(s)
     pid = spawn()
     return {"ok": True, "msg": f"artwork download started (pid {pid}) - lanflix plex artwork shows progress"}
 

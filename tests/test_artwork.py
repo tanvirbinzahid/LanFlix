@@ -12,6 +12,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(art, "STOP", tmp_path / "artwork.stop")
     monkeypatch.setattr(art, "DATA_DIR", tmp_path)
     monkeypatch.setattr(art, "pms_dir", lambda: "/pms")
+    monkeypatch.setattr(art, "compress_enabled", lambda: False)
     return tmp_path
 
 
@@ -219,8 +220,39 @@ def test_shrink_existing_replaces_big_files_and_remembers_where_it_was(tmp_path)
 def test_full_disk_shrinks_first_then_continues(sandbox):
     free = iter([1 << 30, 1 << 40])
     calls = []
-    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS),
+    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS), compress=False,
                    exists=exists, token="t", locate=lambda g, t: {}, put=lambda *a: True, pms="/pms",
                    free=lambda: next(free, 1 << 40), refresh=lambda rk: True,
                    shrink_all=lambda *a, **k: calls.append(1) or {"files": 5, "shrunk": 3, "saved": 9}).run()
     assert calls == [1] and s["done"] and s["shrunk"] and "stopped" not in s
+
+
+def test_compress_on_shrinks_existing_first_and_new_downloads(sandbox):
+    calls, writes = [], []
+    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS), compress=True,
+                   exists=exists, token="t", pms="/pms", free=lambda: 1 << 40, refresh=lambda rk: True,
+                   locate=lambda g, t: {"thumb": "https://x", "art": "https://y"}, fetch=lambda u: b"big",
+                   write=lambda p, d: writes.append(d) or True, put=lambda *a: True,
+                   shrink_fn=lambda data, box: b"small", shrink_all=lambda *a, **k: calls.append(1) or {}).run()
+    assert calls == [1] and s["done"] and writes and set(writes) == {b"small"}
+
+
+def test_compress_off_keeps_originals_and_skips_the_shrink_pass(sandbox):
+    calls, writes = [], []
+    art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS), compress=False,
+               exists=exists, token="t", pms="/pms", free=lambda: 1 << 40, refresh=lambda rk: True,
+               locate=lambda g, t: {"thumb": "https://x"}, fetch=lambda u: b"big",
+               write=lambda p, d: writes.append(d) or True, put=lambda *a: True,
+               shrink_all=lambda *a, **k: calls.append(1) or {}).run()
+    assert not calls and set(writes) == {b"big"}
+
+
+def test_start_continues_a_saved_run_without_plex_and_reshrink_resets(sandbox, monkeypatch):
+    monkeypatch.setattr(art, "spawn", lambda: 7)
+    assert not art.start(None)["ok"]                           # nothing saved: needs the libraries
+    st = art.new_state(SECS)
+    st.update(shrunk=True, shrink_at={"thumb/1": 5}, stopped="disk full")
+    art.save_state(st)
+    assert art.resumable() and art.start(None, reshrink=True)["ok"]
+    s = art.load_state()
+    assert "shrunk" not in s and "shrink_at" not in s and s["sections"] == [list(x) for x in SECS]

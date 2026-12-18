@@ -151,6 +151,8 @@ Run these inside Ubuntu, or prefix them with `~/` from Termux.
 | `lanflix plex edit KEY --add FOLDER --remove FOLDER --name N` | change a library |
 | `lanflix plex start\|stop\|restart` | Plex itself (a stop is respected by the watcher) |
 | `lanflix plex refresh [KEY…] --metadata` | re-fetch all metadata/artwork; resumed automatically if Plex restarts, paused while someone watches |
+| `lanflix plex artwork [--start\|--stop\|--shrink]` | download only the **missing** posters, backgrounds and episode stills (~3 per second, from Plex's online metadata service; never touches the media mount). The watcher keeps it running until done and looks for new gaps daily (`artwork_auto daily\|off`). `--shrink` compresses what's already on disk |
+| `lanflix settings set artwork_compress on\|off` | **on** (default): store pictures at the size Plex shows them (posters 1000×1500, backgrounds 1920×1080, stills 1280×720, JPEG quality 85) instead of the multi-MB originals, about 3–5× less disk. Needs `apt install python3-pil` in the chroot (skipped without it). Before a download run, the pictures already there are compressed first |
 | `lanflix plex refresh --pause` / `--cancel` | stop it now and continue at night / stop it for good |
 | `lanflix plex tune [--apply]` | show / apply the network-friendly Plex settings |
 | `lanflix local` | local storage Plex can use, e.g. the **phone's own storage at `/mnt/phone`** (read-only) |
