@@ -109,6 +109,9 @@ DEFAULTS: dict = {
     # multi-MB originals: ~3-5x less disk, mostly matters on a phone/SD card
     "artwork_compress": "on",
     "artwork_quality": "70",     # JPEG quality for compressed artwork (measured: q70 ~32% smaller than q85)
+    # "full": posters 1000x1500 / backgrounds 1920x1080 / stills 1280x720;
+    # "small": 680x1020 / 1280x720 / 960x540 (measured on the card: about half the space of full at q70)
+    "artwork_size": "full",
     # Scheduled restart (see schedule.py): "off", "daily 06:00",
     # "weekly sun,wed 04:30" (several times: "daily 06:00,18:00").
     "restart_schedule": "off",
@@ -164,7 +167,8 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "refresh_parallel": {"1", "2", "3", "4", "all"},
     "artwork_auto": {"daily", "off"},
     "artwork_compress": {"on", "off"},
-    "artwork_quality": {"60", "65", "70", "75", "80", "85", "90"},
+    "artwork_quality": {"40", "50", "60", "65", "70", "75", "80", "85", "90"},
+    "artwork_size": {"full", "small"},
     "restart_what": {"all", "plex", "mount"},
     "restart_wait": {"0", "30", "60", "120", "240"},
 }

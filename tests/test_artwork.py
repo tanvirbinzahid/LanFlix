@@ -262,3 +262,13 @@ def test_lower_quality_is_smaller():
     pytest.importorskip("PIL")
     big = _jpeg(2000, 3000)
     assert len(art.shrink(big, (1000, 1500), q=70)) < len(art.shrink(big, (1000, 1500), q=85))
+
+
+def test_small_size_setting(monkeypatch):
+    import app.config as cfg
+    monkeypatch.setattr(cfg, "load", lambda *a, **k: {"artwork_size": "small", "artwork_quality": "70"})
+    assert art.sizes()[("thumb", 1)] == (680, 1020) and art.shrink_above() == 140_000
+    monkeypatch.setattr(cfg, "load", lambda *a, **k: {"artwork_size": "full", "artwork_quality": "70"})
+    assert art.sizes()[("thumb", 1)] == (1000, 1500) and art.shrink_above() == art.SHRINK_ABOVE
+    monkeypatch.setattr(cfg, "load", lambda *a, **k: {"artwork_size": "full", "artwork_quality": "40"})
+    assert art.shrink_above() == 140_000

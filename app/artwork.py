@@ -64,6 +64,8 @@ WORKERS = int(os.environ.get("LANFLIX_ART_WORKERS", "16") or 16)   # downloads a
 MIN_FREE = 3 << 30                # stop when the artwork disk has less free space than this
 MAX_SIZE = {("thumb", 1): (1000, 1500), ("thumb", 2): (1000, 1500), ("thumb", 3): (1000, 1500),
             ("art", 1): (1920, 1080), ("art", 2): (1920, 1080), ("thumb", 4): (1280, 720)}
+MAX_SIZE_SMALL = {("thumb", 1): (680, 1020), ("thumb", 2): (680, 1020), ("thumb", 3): (680, 1020),
+                  ("art", 1): (1280, 720), ("art", 2): (1280, 720), ("thumb", 4): (960, 540)}
 SHRINK_ABOVE = 250_000            # bytes; smaller files are left exactly as downloaded
 JPEG_QUALITY = 70                 # default; the artwork_quality setting wins (quality())
 POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink posters (slow, see above)
@@ -263,6 +265,26 @@ def write_file(path: str, data: bytes) -> bool:
 
 
 
+def sizes() -> dict:
+    """Pixel limits per picture kind for the artwork_size setting."""
+    try:
+        from .config import load
+        return MAX_SIZE_SMALL if str(load().get("artwork_size", "full")) == "small" else MAX_SIZE
+    except Exception:
+        return MAX_SIZE
+
+
+def shrink_above() -> int:
+    """Files bigger than this get compressed: lower when the target is smaller."""
+    try:
+        from .config import load
+        c = load()
+        small = str(c.get("artwork_size", "full")) == "small" or int(c.get("artwork_quality", JPEG_QUALITY)) < 60
+        return 140_000 if small else SHRINK_ABOVE
+    except Exception:
+        return SHRINK_ABOVE
+
+
 def quality() -> int:
     try:
         from .config import load
@@ -271,9 +293,11 @@ def quality() -> int:
         return JPEG_QUALITY
 
 
-def shrink(data: bytes, box: tuple[int, int] | None, above: int = SHRINK_ABOVE, q: int | None = None) -> bytes:
+def shrink(data: bytes, box: tuple[int, int] | None, above: int | None = None, q: int | None = None) -> bytes:
     """The picture at most `box` pixels as JPEG; the original if that is not smaller
     (or Pillow is missing, or it is not a picture Pillow can read)."""
+    if above is None:
+        above = shrink_above()
     if not box or len(data) <= above:
         return data
     try:
@@ -295,8 +319,10 @@ def shrink(data: bytes, box: tuple[int, int] | None, above: int = SHRINK_ABOVE, 
 
 
 def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int = 4,
-                    above: int = SHRINK_ABOVE, start: dict | None = None, on_progress=None) -> dict:
+                    above: int | None = None, start: dict | None = None, on_progress=None) -> dict:
     q = quality()
+    above = shrink_above() if above is None else above
+    limits = sizes()
     """Shrink big pictures already on the artwork disk, in place. Returns totals.
     `start`/`on_progress` carry {"<field>/<type>": last id} so a restart continues."""
     done = dict(start or {})
@@ -321,7 +347,7 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
                 tot["shrunk"] += 1
                 tot["saved"] += size - len(b)
 
-    for (field, mtype), box in MAX_SIZE.items():
+    for (field, mtype), box in limits.items():
         col = "user_thumb_url" if field == "thumb" else "user_art_url"
         key = f"{field}/{mtype}"
         last = int(done.get(key, 0))
@@ -422,7 +448,7 @@ class Filler:
             data = self.fetch(resized(url, POSTER_SIZE) if shrink else url)
             if not data:
                 return "failed:download"
-            data = self.shrink(data, MAX_SIZE.get((field, mtype)))
+            data = self.shrink(data, sizes().get((field, mtype)))
             return "fixed" if self.write(target, data) else "failed:write"
         if url:
             with self._puts:
