@@ -306,6 +306,14 @@ def plex(a) -> int:
             return 0
         if getattr(a, "stop", False):
             return result(art.stop())
+        if getattr(a, "clean", False):
+            yes = bool(getattr(a, "yes", False))
+            con = art.open_db()
+            t = art.clean_unused(con, art.pms_dir(), delete=yes,
+                                 log=lambda m: print(time.strftime("%H:%M:%S"), m, flush=True))
+            out(OK, f"{t['orphan_folders']:,} folders + {t['unused_files']:,} pictures, {t['bytes'] / 1e9:.1f} GB "
+                    + ("removed" if yes else "can be removed - add --yes"))
+            return 0
         if getattr(a, "start", False) or getattr(a, "shrink", False):
             if art.resumable():                 # continue the saved run: Plex needn't answer
                 return result(art.start(None, reshrink=getattr(a, "shrink", False)))

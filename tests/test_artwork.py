@@ -272,3 +272,59 @@ def test_small_size_setting(monkeypatch):
     assert art.sizes()[("thumb", 1)] == (1000, 1500) and art.shrink_above() == art.SHRINK_ABOVE
     monkeypatch.setattr(cfg, "load", lambda *a, **k: {"artwork_size": "full", "artwork_quality": "40"})
     assert art.shrink_above() == 140_000
+
+
+def _clean_fixture(tmp_path):
+    import os
+    con = sqlite3.connect(":memory:")
+    con.execute("create table metadata_items (id integer, metadata_type integer, hash text, user_thumb_url text, "
+                "user_art_url text, user_clear_logo_url text, user_square_art_url text)")
+    con.execute("insert into metadata_items values (1, 1, 'abc', 'metadata://posters/keep', 'metadata://art/bg', "
+                "'metadata://clearLogos/logo', 'metadata://squareArt/sq')")
+    pms = str(tmp_path)
+    live = os.path.join(pms, "Metadata", "Movies", "a", "bc.bundle", "Contents", "_combined")
+    gone = os.path.join(pms, "Metadata", "Movies", "z", "zz.bundle", "Contents", "_combined", "posters")
+    files = {}
+    for rel in ("posters/keep", "posters/old1", "art/bg", "art/old2", "clearLogos/logo", "clearLogos/x",
+                "squareArt/y"):
+        f = os.path.join(live, *rel.split("/"))
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        open(f, "wb").write(b"x" * 100)
+        files[rel] = f
+    os.makedirs(gone)
+    open(os.path.join(gone, "p"), "wb").write(b"y" * 50)
+    return con, pms, files, os.path.dirname(os.path.dirname(os.path.dirname(gone)))
+
+
+def test_clean_counts_then_removes_only_garbage(tmp_path):
+    import os
+    con, pms, files, orphan = _clean_fixture(tmp_path)
+    later = __import__("time").time() + 2 * 86400
+    t = art.clean_unused(con, pms, delete=False, log=lambda m: None, now=later)
+    assert t["unused_files"] == 2 and t["orphan_folders"] == 1 and t["bytes"] == 250
+    assert all(os.path.exists(f) for f in files.values()) and os.path.isdir(orphan)      # dry run
+    art.clean_unused(con, pms, delete=True, log=lambda m: None, now=later)
+    assert not os.path.exists(files["posters/old1"]) and not os.path.exists(files["art/old2"])
+    assert not os.path.isdir(orphan)
+    for keep in ("posters/keep", "art/bg", "clearLogos/logo", "clearLogos/x", "squareArt/y"):
+        assert os.path.exists(files[keep]), keep                    # in use, or a kind it never touches
+
+
+def test_clean_leaves_new_files_alone(tmp_path):
+    con, pms, files, orphan = _clean_fixture(tmp_path)
+    t = art.clean_unused(con, pms, delete=True, log=lambda m: None)          # all just written
+    assert t["unused_files"] == 0 and t["orphan_folders"] == 0
+
+
+def test_logo_keeps_transparency():
+    pytest.importorskip("PIL")
+    import io
+    import os as _os
+
+    from PIL import Image
+    im = Image.frombytes("RGBA", (1600, 620), _os.urandom(1600 * 620 * 4))
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    out = art.shrink(b.getvalue(), (800, 310), above=1000, keep_png=True)
+    o = Image.open(io.BytesIO(out))
+    assert o.format == "PNG" and o.mode == "RGBA" and o.size == (800, 310)

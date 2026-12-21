@@ -375,6 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
     px.add_argument("--stop", action="store_true", help="artwork: stop the download")
     px.add_argument("--shrink", action="store_true",
                     help="artwork: compress the pictures already on disk to the size Plex shows them")
+    px.add_argument("--clean", action="store_true",
+                    help="artwork: show the garbage on the artwork disk (pictures no item uses, folders of "
+                         "removed items); with --yes remove it")
     px.add_argument("--run", action="store_true", help=argparse.SUPPRESS)   # the background worker
     px.add_argument("--metadata", action="store_true",
                     help="refresh: re-fetch ALL metadata/artwork (resumed automatically after restarts)")

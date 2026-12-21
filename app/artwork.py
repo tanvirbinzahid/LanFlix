@@ -66,6 +66,11 @@ MAX_SIZE = {("thumb", 1): (1000, 1500), ("thumb", 2): (1000, 1500), ("thumb", 3)
             ("art", 1): (1920, 1080), ("art", 2): (1920, 1080), ("thumb", 4): (1280, 720)}
 MAX_SIZE_SMALL = {("thumb", 1): (680, 1020), ("thumb", 2): (680, 1020), ("thumb", 3): (680, 1020),
                   ("art", 1): (1280, 720), ("art", 2): (1280, 720), ("thumb", 4): (960, 540)}
+# also compressed in place (they are in use: 24,785 square arts, 17,180 clear logos on the phone)
+EXTRA_KINDS = (("square", "user_square_art_url", (1, 2), (1080, 1080), (720, 720), False),
+               ("logo", "user_clear_logo_url", (1, 2), (800, 310), (600, 232), True))   # logos keep PNG alpha
+URL_COLS = ("user_thumb_url", "user_art_url", "user_banner_url", "user_music_url", "user_clear_logo_url",
+            "user_square_art_url")
 SHRINK_ABOVE = 250_000            # bytes; smaller files are left exactly as downloaded
 JPEG_QUALITY = 70                 # default; the artwork_quality setting wins (quality())
 POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink posters (slow, see above)
@@ -293,9 +298,10 @@ def quality() -> int:
         return JPEG_QUALITY
 
 
-def shrink(data: bytes, box: tuple[int, int] | None, above: int | None = None, q: int | None = None) -> bytes:
-    """The picture at most `box` pixels as JPEG; the original if that is not smaller
-    (or Pillow is missing, or it is not a picture Pillow can read)."""
+def shrink(data: bytes, box: tuple[int, int] | None, above: int | None = None, q: int | None = None,
+           keep_png: bool = False) -> bytes:
+    """The picture at most `box` pixels as JPEG (as PNG with keep_png and transparency);
+    the original if that is not smaller (or Pillow is missing, or it can't read it)."""
     if above is None:
         above = shrink_above()
     if not box or len(data) <= above:
@@ -308,9 +314,14 @@ def shrink(data: bytes, box: tuple[int, int] | None, above: int | None = None, q
         if im.format == "JPEG":
             im.draft("RGB", box)                  # decode at reduced size: much faster
         im.thumbnail(box, Image.LANCZOS)
+        out = io.BytesIO()
+        alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+        if keep_png and alpha:
+            im.save(out, "PNG", optimize=True)
+            b = out.getvalue()
+            return b if len(b) < len(data) else data
         if im.mode not in ("RGB", "L"):
             im = im.convert("RGB")
-        out = io.BytesIO()
         im.save(out, "JPEG", quality=q or quality(), optimize=True)
         b = out.getvalue()
         return b if len(b) < len(data) else data
@@ -320,16 +331,21 @@ def shrink(data: bytes, box: tuple[int, int] | None, above: int | None = None, q
 
 def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int = 4,
                     above: int | None = None, start: dict | None = None, on_progress=None) -> dict:
+    """Shrink big pictures already on the artwork disk, in place. Returns totals.
+    `start`/`on_progress` carry {"<kind>/<type>": last id} so a restart continues."""
     q = quality()
     above = shrink_above() if above is None else above
-    limits = sizes()
-    """Shrink big pictures already on the artwork disk, in place. Returns totals.
-    `start`/`on_progress` carry {"<field>/<type>": last id} so a restart continues."""
+    small = sizes() is MAX_SIZE_SMALL
+    kinds = [(f"{field}/{mtype}", "user_thumb_url" if field == "thumb" else "user_art_url", mtype, box, False)
+             for (field, mtype), box in sizes().items()]
+    have = {r[1] for r in con.execute("pragma table_info(metadata_items)")}   # older Plex: fewer columns
+    kinds += [(f"{k}/{mt}", col, mt, sm if small else full, png)
+              for k, col, mts, full, sm, png in EXTRA_KINDS for mt in mts if col in have]
     done = dict(start or {})
     tot = {"files": 0, "shrunk": 0, "saved": 0}
     lock = threading.Lock()
 
-    def one(f: str, box) -> None:
+    def one(f: str, box, png: bool) -> None:
         try:
             size = os.path.getsize(f)
         except OSError:
@@ -341,15 +357,13 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
                 data = fh.read()
         except OSError:
             return
-        b = shrink(data, box, above, q)
+        b = shrink(data, box, above, q, keep_png=png)
         if len(b) < size and write_file(f, b):
             with lock:
                 tot["shrunk"] += 1
                 tot["saved"] += size - len(b)
 
-    for (field, mtype), box in limits.items():
-        col = "user_thumb_url" if field == "thumb" else "user_art_url"
-        key = f"{field}/{mtype}"
+    for key, col, mtype, box, png in kinds:
         last = int(done.get(key, 0))
         while not stop():
             rows = con.execute(f"select id, hash, {col} from metadata_items where metadata_type=? and id>? "
@@ -358,7 +372,7 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
                 break
             files = [f for f in (image_file(r[2], mtype, r[1] or "", pms) for r in rows) if f]
             with ThreadPoolExecutor(workers) as ex:
-                list(ex.map(lambda f: one(f, box), files))
+                list(ex.map(lambda f: one(f, box, png), files))
             tot["files"] += len(files)
             last = rows[-1][0]
             done[key] = last
@@ -366,6 +380,70 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
                 on_progress(done, tot)
         log(f"artwork: shrink {key} done - {tot['shrunk']:,} files smaller so far, "
             f"{tot['saved'] / 1e9:.1f} GB freed")
+    return tot
+
+
+def clean_unused(con, pms: str, delete: bool = False, log=print, stop=lambda: False,
+                 min_age_s: float = 86400, now: float | None = None) -> dict:
+    """Garbage on the artwork disk: folders of items that are no longer in Plex, and old
+    posters/backgrounds that NO item points to any more (earlier choices, replaced files,
+    interrupted .part writes). Square art, clear logos and theme music are never touched.
+    Only files older than min_age_s (Plex may be writing a new one). delete=False: count only."""
+    import shutil
+    now = time.time() if now is None else now
+    have = {r[1] for r in con.execute("pragma table_info(metadata_items)")}
+    cols = [c for c in URL_COLS if c in have]
+    refs: set[str] = set()
+    for c in cols:
+        for (u,) in con.execute(f"select {c} from metadata_items where {c} like 'metadata://%'"):
+            refs.add(u[len("metadata://"):])
+    hashes = {h for (h,) in con.execute("select hash from metadata_items where hash is not null and hash != ''")}
+    tot = {"orphan_folders": 0, "unused_files": 0, "bytes": 0, "bundles": 0}
+
+    def old(path: str) -> bool:
+        try:
+            return now - os.path.getmtime(path) > min_age_s
+        except OSError:
+            return False
+
+    for kind in ("Movies", "TV Shows"):
+        base = os.path.join(pms, "Metadata", kind)
+        if not os.path.isdir(base):
+            continue
+        for a in sorted(os.listdir(base)):
+            if stop():
+                return tot
+            for b in os.listdir(os.path.join(base, a)):
+                if not b.endswith(".bundle"):
+                    continue
+                tot["bundles"] += 1
+                bp = os.path.join(base, a, b)
+                if a + b[:-7] not in hashes:
+                    files = [os.path.join(r, f) for r, _, fs in os.walk(bp) for f in fs]
+                    if all(old(f) for f in files):
+                        tot["orphan_folders"] += 1
+                        tot["bytes"] += sum(os.path.getsize(f) for f in files)
+                        if delete:
+                            shutil.rmtree(bp, ignore_errors=True)
+                    continue
+                for sub in ("posters", "art"):
+                    d = os.path.join(bp, "Contents", "_combined", sub)
+                    if not os.path.isdir(d):
+                        continue
+                    for f in os.listdir(d):
+                        fp = os.path.join(d, f)
+                        if f"{sub}/{f}" in refs or not os.path.isfile(fp) or not old(fp):
+                            continue
+                        tot["unused_files"] += 1
+                        tot["bytes"] += os.path.getsize(fp)
+                        if delete:
+                            try:
+                                os.remove(fp)
+                            except OSError:
+                                pass
+        log(f"artwork: clean {kind} - {tot['orphan_folders']:,} folders of removed items, "
+            f"{tot['unused_files']:,} unused pictures, {tot['bytes'] / 1e9:.1f} GB "
+            f"{'removed' if delete else 'removable'}")
     return tot
 
 
