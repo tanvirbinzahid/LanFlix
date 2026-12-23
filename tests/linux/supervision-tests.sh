@@ -69,7 +69,14 @@ cat > /tmp/fake-activities.xml <<'XML'
 <MediaContainer size="1"><Activity uuid="m1" type="library.update.item.metadata" title="Updating Metadata" subtitle="Dune" progress="49"></Activity></MediaContainer>
 XML
 sleep 8
-echo "$(LC_ALL=C date '+%b %d, %Y %H:%M:%S').384 [1] ERROR - Waited over 10 seconds for a busy database; giving up." >> "$PLOG/Plex Media Server.log"
+plog() { echo "$(LC_ALL=C date '+%b %d, %Y %H:%M:%S').384 [1] $1" >> "$PLOG/Plex Media Server.log"; }
+cancels() { n=$(grep -c "cancel /library/sections/all/refresh" /tmp/plex-calls 2>/dev/null); echo "${n:-0}"; }
+c0=$(cancels)
+plog "ERROR - Waited over 10 seconds for a busy database; giving up."
+waitfor 'grep -q "nobody is watching, so it carries on" "$LANFLIX_HOME/events.log"' 40 && ok "busy database, nobody there: the work carries on" || { no "busy database, nobody there: carries on"; tail -4 "$LANFLIX_HOME/events.log"; }
+[ "$(cancels)" = "$c0" ] && ok "nothing was cancelled for nobody" || no "work was cancelled with nobody there"
+plog "DEBUG - Request: [192.168.0.9:5011 (Subnet)] POST /playQueues?type=video (2 live) #1 (token)"
+plog "ERROR - Waited over 10 seconds for a busy database; giving up."
 waitfor 'grep -q "Paused the background work" "$LANFLIX_HOME/events.log"' 40 && ok "blocked writes (playback error) pause the refresh" || { no "blocked writes pause the refresh"; tail -4 "$LANFLIX_HOME/events.log"; }
 grep -q "cancel /library/sections/all/refresh" /tmp/plex-calls && ok "Plex was told to cancel the refresh" || no "Plex was told to cancel the refresh"
 grep -q '"paused": true' "$LANFLIX_HOME/plex-refresh.json" && ok "refresh kept, marked paused (continues at night)" || no "refresh marked paused"

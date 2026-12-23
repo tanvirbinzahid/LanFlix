@@ -328,3 +328,41 @@ def test_logo_keeps_transparency():
     out = art.shrink(b.getvalue(), (800, 310), above=1000, keep_png=True)
     o = Image.open(io.BytesIO(out))
     assert o.format == "PNG" and o.mode == "RGBA" and o.size == (800, 310)
+
+
+def test_daily_pass_compresses_only_what_is_new(sandbox, monkeypatch):
+    monkeypatch.setattr(art, "spawn", lambda: 7)
+    monkeypatch.setattr(art, "shrink_sig", lambda: "full/70")
+    st = art.new_state(SECS)
+    st.update(done=True, shrunk=True, shrink_at={"thumb/1": 960494}, shrink_sig="full/70")
+    art.save_state(st)
+    assert art.start(SECS)["ok"]
+    s = art.load_state()
+    assert not s["done"] and s["shrink_at"] == {"thumb/1": 960494} and "shrunk" not in s   # goes on from there
+    st.update(shrink_sig="full/85")                                  # the quality setting was changed
+    art.save_state(st)
+    art.start(SECS)
+    assert "shrink_at" not in art.load_state()                       # everything again
+    art.save_state({**st, "shrink_sig": "full/70"})
+    art.start(SECS, reshrink=True)                                   # asked for by hand
+    assert "shrink_at" not in art.load_state()
+
+
+def test_finished_shrink_remembers_its_settings(sandbox, monkeypatch):
+    monkeypatch.setattr(art, "shrink_sig", lambda: "small/70")
+    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS), compress=True,
+                   exists=exists, token="t", pms="/pms", free=lambda: 1 << 40, refresh=lambda rk: True,
+                   locate=lambda g, t: {}, put=lambda *a: True, shrink_all=lambda *a, **k: {}).run()
+    assert s["shrink_sig"] == "small/70"
+
+
+def test_compressed_pictures_are_not_re_encoded(tmp_path, monkeypatch):
+    pytest.importorskip("PIL")
+    f = art.image_file("metadata://posters/p2", 1, "bcd", str(tmp_path))
+    __import__("os").makedirs(__import__("os").path.dirname(f))
+    once = art.shrink(_jpeg(2000, 3000), (1000, 1500), q=70)
+    assert len(once) > art.SHRINK_ABOVE                              # still "big": the old rule re-encoded it daily
+    open(f, "wb").write(once)
+    monkeypatch.setattr(art, "quality", lambda: 70)
+    tot = art.shrink_existing(make_db(ROWS), str(tmp_path), log=lambda m: None, workers=1)
+    assert tot["shrunk"] == 0 and open(f, "rb").read() == once

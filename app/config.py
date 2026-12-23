@@ -102,6 +102,9 @@ DEFAULTS: dict = {
     "refresh_while_watching": "on",
     # how many libraries the artwork/metadata refresh works on at once ("all" = every one)
     "refresh_parallel": "3",
+    # films Plex marked missing although their files are on the mount (a scan ran while the
+    # network was away): rescan their folders to bring them back (app/restore.py)
+    "plex_restore": "on",
     # missing posters/backgrounds: "daily" = the watcher keeps the download running until
     # done and checks for new gaps once a day (app/artwork.py); "off" = only by hand
     "artwork_auto": "daily",
@@ -165,6 +168,7 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "plex_heavy_hours": {"0-6", "1-7", "2-8", "3-9", "23-7", "any"},
     "refresh_while_watching": {"on", "off"},
     "refresh_parallel": {"1", "2", "3", "4", "all"},
+    "plex_restore": {"on", "off"},
     "artwork_auto": {"daily", "off"},
     "artwork_compress": {"on", "off"},
     "artwork_quality": {"40", "50", "60", "65", "70", "75", "80", "85", "90"},

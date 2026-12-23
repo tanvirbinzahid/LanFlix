@@ -369,7 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
     px = cmd("plex", m.plex, "Plex: start/stop/restart, libraries, scan, refresh, tune, add/edit/remove, "
                              "open, trash")
     px.add_argument("action", choices=["start", "stop", "restart", "libraries", "scan", "refresh", "tune", "convert",
-                                       "artwork", "add", "edit", "remove", "open", "trash", "protect-trash"])
+                                       "artwork", "hidden", "add", "edit", "remove", "open", "trash", "protect-trash"])
     px.add_argument("--start", action="store_true",
                     help="artwork: download every missing poster/background (runs in the background)")
     px.add_argument("--stop", action="store_true", help="artwork: stop the download")

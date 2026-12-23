@@ -73,6 +73,7 @@ kill $W; wait $W 2>/dev/null
 $L logs events >/tmp/out; has "logs events shows the heal" "Auto-heal"
 
 . /kit/supervision-tests.sh
+. /kit/restore-tests.sh
 
 echo "== settings, quick links, logs"
 chk "settings set poll_interval 5" $L settings set poll_interval 5

@@ -242,6 +242,7 @@ def _hung_engine(monkeypatch, viewers=0):
     from app import plexhealth, rclone
     e = E.Engine.__new__(E.Engine)
     e._hung = {"seen": {}, "next": 0.0, "noted": set(), "redo": None}
+    e._restore = {"next": 1e18, "thread": None, "tried": {}}
     e._busy = False
     from types import SimpleNamespace
     e.health = SimpleNamespace(reconnecting=False)

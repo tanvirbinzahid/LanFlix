@@ -12,6 +12,8 @@ Copied to <dir>/"Plex Media Server" it also plays the Plex PROCESS (its comm
 name is then "Plex Media Serv"), so crash recovery can be tested for real.
 """
 
+import os
+import sqlite3
 import sys
 import time
 import urllib.parse
@@ -42,6 +44,20 @@ def note(line):
         f.write(line + "\n")
 
 
+DB = ("/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases/"
+      "com.plexapp.plugins.library.db")
+
+
+def unhide(folder):
+    """What a real folder scan does: files that exist are no longer marked missing."""
+    con = sqlite3.connect(DB, timeout=10)
+    for (f,) in con.execute("select file from media_parts where deleted_at is not null").fetchall():
+        if f.startswith(folder + "/") and os.path.exists(f):
+            con.execute("update media_parts set deleted_at = null where file = ?", (f,))
+    con.commit()
+    con.close()
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -68,7 +84,7 @@ class H(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        p, _ = self._req()
+        p, q = self._req()
         if p is None:
             return
         if p == "/library/metadata/879074":   # Baby (2015): 1080p h264 + auto-selected PGS subs
@@ -105,7 +121,10 @@ class H(BaseHTTPRequestHandler):
         if p.endswith("/all"):
             return self._xml('<MediaContainer totalSize="42"/>')
         if p.endswith("/refresh"):
-            note("refresh " + p + (" force" if "force=1" in self.path else ""))
+            folder = q.get("path", [""])[0]
+            note("refresh " + p + (" force" if "force=1" in self.path else "") + (f" folder {folder}" if folder else ""))
+            if folder:
+                unhide(folder)
             return self._xml("<ok/>")
         if p == "/system/agents":
             return self._xml('<MediaContainer><Agent identifier="tv.plex.agents.movie"/>'

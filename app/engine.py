@@ -27,10 +27,17 @@ Headless watcher extras (`lanflix watch`, see plexhealth.py):
                   Plex restart until Plex reports it finished.
   write guard     playback needs database WRITES; a big refresh/scan can block
                   them ("busy database" in Plex's log -> "An error occurred
-                  loading items to play"). When that happens, or someone starts
+                  loading items to play"). When that happens while someone
+                  watches or has just pressed play, or someone starts
                   watching during a metadata refresh, the refresh is cancelled
                   and continues in plex_heavy_hours (default 01-07) when nobody
-                  is watching.
+                  is watching. With nobody there it is left alone: cancelling
+                  every scan at the first busy line meant none ever finished.
+  scan shield     no route to the servers (Wi-Fi gone) -> stop library scans at
+                  once: Plex reads a failed listing as "deleted" and hid 9,900
+                  films in 10 minutes on 2026-12-20.
+  restore         files Plex marks missing that are on the mount again: rescan
+                  their folders (restore.py, setting plex_restore).
   pressure        memory thrashing / no swap on a small box is reported.
 Events go to <config>/events.log so `lanflix logs events` and the dashboard
 see what a background `lanflix watch` did.
@@ -98,6 +105,11 @@ CANCEL_RETRY_S = (60.0) * _S              # a cancel Plex didn't answer is retri
 FS_CHECK_S = (600.0) * _S                 # kernel log scan for disk/filesystem errors
 FS_NOTE_S = (3600.0) * _S                 # repeat a storage warning at most hourly
 SCHED_CHECK_S = (20.0) * _S               # scheduled restart: how often to look
+PLAY_RECENT_S = (180.0) * _S              # a play button pressed this recently counts as "someone is there"
+SHIELD_EVERY_S = (5.0) * _S               # network away: make sure this often that no scan runs
+RESTORE_FIRST_S = (180.0) * _S            # hidden films: first look after the watcher starts
+RESTORE_AFTER_S = (60.0) * _S             # ...and after an outage: before REDO_AFTER_S scans the whole library
+RESTORE_EVERY_S = (1800.0) * _S           # ...and then this often
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -160,6 +172,10 @@ class Engine:
         self._stuck = {"since": None, "next": 0.0, "last": -1e18, "noted": False}
         self._hung = {"seen": {}, "next": 0.0, "noted": set(), "redo": None, "redone": {}}
         self._art = {"next": 0.0, "respawned": -1e18}
+        self._play_seen = -1e18               # last time someone pressed play / reported progress
+        self._guard_cancel = -1e18            # last time background work was cancelled for playback
+        self._shield = {"lost": None, "next": 0.0, "sections": set(), "busy": False}
+        self._restore = {"next": time.monotonic() + RESTORE_FIRST_S, "thread": None, "tried": {}}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -210,6 +226,7 @@ class Engine:
         self._release_stuck_action()
         self._edges(st)
         if self.heal:
+            self._scan_shield()               # first: every second counts here
             self._auto_heal(st)
             self._plex_watchdog(st)
             self._trash_guard(st)
@@ -218,6 +235,76 @@ class Engine:
             self._stuck_reads(st)
             self._hung_readers(st)
             self._artwork_keeper()
+            self._restore_hidden(st)
+
+    # ── scans on a network that comes and goes (2026-12-20) ──
+    def _scan_shield(self, now: float | None = None, online=None) -> None:
+        """No route to the source servers: stop library scans before Plex takes every
+        film for deleted; start them again when the network is back."""
+        if os.name == "nt":
+            return
+        from . import restore
+        now = time.monotonic() if now is None else now
+        s = self._shield
+        if (online or restore.online)():
+            if s["lost"] is not None:
+                away, s["lost"] = now - s["lost"], None
+                self.event(f"Network back after {away / 60:.0f} min" if away >= 90 else
+                           f"Network back after {away:.0f} s")
+                if s["sections"]:
+                    self._plan_redo(now, sections=s["sections"])
+                    s["sections"] = set()
+                self._restore["next"] = min(self._restore["next"], now + RESTORE_AFTER_S)
+            return
+        if s["lost"] is None:
+            s.update(lost=now, next=0.0)
+            self.event("Network gone (no route to the source servers) - library scans stop until it is back, "
+                       "so Plex doesn't take the films for deleted")
+        if now < s["next"] or s["busy"]:
+            return
+        s["next"], s["busy"] = now + SHIELD_EVERY_S, True
+        threading.Thread(target=self._stop_scans, name="shield", daemon=True).start()
+
+    def _stop_scans(self) -> None:
+        from . import plexhealth as ph
+        try:
+            acts = ph.activities()
+            scans = [a for a in acts or [] if a["type"] in ph.SCAN_TYPES]
+            if scans or acts is None:
+                self._shield["sections"] |= {str(a["section"]) for a in scans if a.get("section")}
+                ph.cancel_refresh()
+        finally:
+            self._shield["busy"] = False
+
+    def _restore_hidden(self, st: dict, now: float | None = None) -> None:
+        """Films Plex marked missing whose files are there: rescan their folders (own thread)."""
+        now = time.monotonic() if now is None else now
+        r = self._restore
+        if now < r["next"] or os.name == "nt" or (r["thread"] is not None and r["thread"].is_alive()):
+            return
+        r["next"] = now + RESTORE_EVERY_S
+        if str(load().get("plex_restore", "on")) == "off" or not st["plex"]["reachable"] or not st["mount"]["healthy"]:
+            return
+        from . import artwork as art
+        from .plexm import _plex_is_local
+        if not _plex_is_local() or not os.path.exists(art.db_path()):
+            return
+        r["thread"] = threading.Thread(target=self._restore_worker, name="restore", daemon=True)
+        r["thread"].start()
+
+    def _restore_worker(self) -> None:
+        from . import restore
+        from .rclone import current_mount
+        try:
+            restore.run(self.event, str(current_mount()), hold=self._restore_hold, tried=self._restore["tried"])
+        except Exception as e:                # never take the watcher down with it
+            self.event(f"Restore of hidden films stopped: {type(e).__name__}: {e} - next try in "
+                       f"{int(RESTORE_EVERY_S / 60)} min")
+
+    def _restore_hold(self) -> bool:
+        """Not now: network or mount away, an action running, or playback just needed the database."""
+        return bool(self._shield["lost"] is not None or self._busy or self.health.reconnecting
+                    or time.monotonic() - self._guard_cancel < WRITE_GUARD_COOLDOWN_S)
 
     def _stuck_reads(self, st: dict, now: float | None = None) -> None:
         """A smaller jam than JAM_WAITING: >= STUCK_WAITING reads unanswered
@@ -395,6 +482,9 @@ class Engine:
         r = self._hung.get("redo")
         if not r or now < r["at"] or self.health.reconnecting:
             return
+        t = self._restore["thread"]
+        if r["sections"] and t is not None and t.is_alive():
+            return                       # hidden films first: a full scan would hold them up for hours
         acts = ph.activities()
         if acts is None:                 # Plex not answering yet: next minute
             return
@@ -434,6 +524,9 @@ class Engine:
         self.health.invalidate()
 
         def reset():
+            from . import plexhealth as ph
+            if any(a["type"] in ph.SCAN_TYPES for a in ph.activities() or []):
+                ph.cancel_refresh()           # the folder is empty for a moment: no scan may see that
             aborted = fuse_abort(current_mount())
             r = RcloneManager.restart(timeout=120)
             return {**r, "msg": ("stuck requests released; " if aborted else "") + str(r.get("msg", ""))}
@@ -492,8 +585,11 @@ class Engine:
 
     def _edges(self, st: dict) -> None:
         cur = {"mount": st["health"].get("state"), "plex": st["plex"]["reachable"]}
-        if self._prev:
-            if cur["mount"] != self._prev["mount"]:
+        if self._prev and not self.heal:      # a dashboard beside the watcher: the watcher writes the log
+            self._plex_back = self._plex_back or (cur["plex"] and not self._prev["plex"])
+        elif self._prev:
+            # slow <-> degraded is the same news ("answers, but badly"): 14,000 lines in 18 days
+            if cur["mount"] != self._prev["mount"] and {cur["mount"], self._prev["mount"]} != {"slow", "degraded"}:
                 self.event(f"Mount health: {self._prev['mount']} -> {cur['mount']}")
             if cur["plex"] != self._prev["plex"]:
                 self.event("Plex online" if cur["plex"] else "Plex unavailable")
@@ -669,7 +765,8 @@ class Engine:
         from . import plexhealth as ph
         try:
             sample, acts, pres = ph.probe(), ph.activities(), ph.pressure()
-            blocked = ph.count_write_blocked(self._logtail.read_new())
+            chunk = self._logtail.read_new()
+            blocked, plays = ph.count_write_blocked(chunk), ph.count_play_attempts(chunk)
             watching = ph.sessions()
             fs = None
             if os.name != "nt" and time.monotonic() >= self._fs["next"]:
@@ -680,7 +777,7 @@ class Engine:
             if tune_due:
                 tuned = self._tune()
             self._perf_result = {"sample": sample, "acts": acts, "pressure": pres, "tuned": tuned,
-                                 "blocked": blocked, "sessions": watching, "fs": fs}
+                                 "blocked": blocked, "plays": plays, "sessions": watching, "fs": fs}
         except Exception as e:            # monitoring must never kill the watcher
             self._perf_result = {"sample": {"alive": None, "error": str(e)}, "acts": None,
                                  "pressure": {}, "tuned": None}
@@ -735,6 +832,8 @@ class Engine:
             p["busy_note"] = now
             self.event(f"Plex still busy ({int((now - p['since']) / 60)} min): {p['busy_with']}")
         self._stall_check(state, acts, now)
+        if res.get("plays"):
+            self._play_seen = now
         if acts is not None:
             self._stuck_scans(acts, now)
             self._write_guard(res, acts, now)
@@ -805,10 +904,19 @@ class Engine:
                 self._write_note = now
                 self.event(f"{why}, with no scan or refresh running to pause")
             return
+        if blocked and res.get("sessions") == 0 and now - self._play_seen > PLAY_RECENT_S:
+            # Nobody watches and nobody pressed play: the work only got in its own way. Up to
+            # 2026-12-24 it was cancelled here too, so no scan of the big libraries ever finished.
+            if self._write_note is None or now - self._write_note >= WRITE_NOTE_S:
+                self._write_note = now
+                self.event(f"Plex's database is busy ({blocked}x) with {ph.summarize(acts)} - nobody is "
+                           "watching, so it carries on")
+            return
         if now < self._guard_next:
             return
         self._guard_next = now + WRITE_GUARD_COOLDOWN_S
         busy = ph.summarize(acts)
+        self._guard_cancel = now
         r = ph.cancel_refresh()
         if m:
             m["cancel_tried"] = time.time()   # a timed-out cancel often still lands

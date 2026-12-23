@@ -392,9 +392,9 @@ def test_heavy_hours(spec, hour, ok):
     assert ph.in_heavy_hours(spec, hour) is ok
 
 
-def _perf(blocked=0, sessions=0, acts_xml=ACTS_XML):
+def _perf(blocked=0, sessions=0, acts_xml=ACTS_XML, plays=0):
     return {"sample": {"alive": True, "db_ms": 30}, "acts": ph.parse_activities(acts_xml),
-            "pressure": {}, "tuned": None, "blocked": blocked, "sessions": sessions}
+            "pressure": {}, "tuned": None, "blocked": blocked, "sessions": sessions, "plays": plays}
 
 
 def _guard_env(monkeypatch, hour):
@@ -413,7 +413,7 @@ def test_blocked_writes_pause_the_refresh_until_quiet_hours(sandbox, monkeypatch
     ph.save_refresh_marker({"sections": ["1", "9"], "requested": time.time(), "issued": time.time(),
                             "quiet_since": None, "resumes": 0})
     e, ev, act = make_engine()
-    e._on_perf(_perf(blocked=2), ST, 1000)                    # someone pressed play: writes fail
+    e._on_perf(_perf(blocked=2, plays=1), ST, 1000)           # someone pressed play: writes fail
     assert calls == ["cancel"] and ph.refresh_marker()["paused"] is True
     assert "could not save (2x 'busy database'" in ev[-1] and "between 1:00 and 7:00" in ev[-1]
     assert act == []                                          # never a restart
@@ -433,15 +433,15 @@ def test_blocked_writes_pause_the_refresh_until_quiet_hours(sandbox, monkeypatch
     assert m and not m["paused"] and "continued the paused" in ev[-1]
 
 
-def test_busy_database_with_nobody_watching_holds_the_pause_only_briefly(sandbox, monkeypatch):
-    # 2026-12-15 13:37: the refresh itself made the database busy, nobody watching, and a 30 min
-    # hold turned a day-long artwork download into 2 minutes of work per half hour.
+def test_failed_play_with_nobody_watching_yet_holds_the_pause_only_briefly(sandbox, monkeypatch):
+    # 2026-12-15 13:37: a 30 min hold turned a day-long artwork download into 2 minutes of
+    # work per half hour. Someone pressed play and it failed: give them 5 minutes to retry.
     calls = _guard_env(monkeypatch, hour=13)
     ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
                             "quiet_since": None, "resumes": 0})
     e, ev, _ = make_engine()
     t0 = time.time()
-    e._on_perf(_perf(blocked=1, sessions=0), ST, 1000)
+    e._on_perf(_perf(blocked=1, sessions=0, plays=1), ST, 1000)
     m = ph.refresh_marker()
     assert calls == ["cancel"] and m["paused"] is True
     assert t0 + eng_mod.BUSY_IDLE_HOLD_S - 5 <= m["hold_until"] <= t0 + eng_mod.BUSY_IDLE_HOLD_S + 5
@@ -491,8 +491,42 @@ def test_blocked_with_nothing_to_pause_is_only_reported(sandbox, monkeypatch):
 def test_scan_blocking_writes_is_cancelled_without_a_marker(sandbox, monkeypatch):
     calls = _guard_env(monkeypatch, hour=21)
     e, ev, _ = make_engine()
-    e._on_perf(_perf(blocked=1), ST, 1000)
+    e._on_perf(_perf(blocked=1, plays=1), ST, 1000)
     assert calls == ["cancel"] and "scheduled scan simply runs again later" in ev[-1]
+
+
+def test_busy_database_with_nobody_there_lets_the_scan_finish(sandbox, monkeypatch):
+    # up to 2026-12-24 one 'busy database' line cancelled every scan even at 4 am: no scan of
+    # the big libraries ever finished, and 9,900 films hidden by an outage stayed hidden.
+    calls = _guard_env(monkeypatch, hour=4)
+    e, ev, _ = make_engine()
+    for t in range(1000, 4000, 60):
+        e._on_perf(_perf(blocked=2, sessions=0), ST, t)
+    assert calls == [] and sum("nobody is watching, so it carries on" in x for x in ev) == 2   # said per 30 min
+    e._on_perf(_perf(blocked=1, sessions=0, plays=1), ST, 4060)      # now someone presses play
+    assert calls == ["cancel"]
+
+
+def test_busy_database_pauses_when_viewers_are_unknown_or_play_was_just_pressed(sandbox, monkeypatch):
+    calls = _guard_env(monkeypatch, hour=4)
+    e, _, _ = make_engine()
+    e._on_perf(_perf(blocked=1, sessions=None), ST, 1000)            # Plex too busy to say who watches
+    assert calls == ["cancel"]
+    e, _, _ = make_engine()
+    calls.clear()
+    e._on_perf(_perf(plays=1), ST, 1000)                             # play pressed ...
+    assert calls == []
+    e._on_perf(_perf(blocked=1), ST, 1060)                           # ... Plex gives up in the next minute
+    assert calls == ["cancel"]
+
+
+def test_play_attempts_are_read_from_plex_log():
+    log = (b"Dec 24, 2026 02:10:43.127 [1] DEBUG - Request: [127.0.0.1:42508 (Loopback)] GET /library/sections/1/refresh\n"
+           b"Dec 24, 2026 02:11:00.000 [1] DEBUG - Request: [192.168.68.112:5011 (Subnet)] POST /playQueues?type=video\n"
+           b"Dec 24, 2026 02:11:01.000 [1] DEBUG - Request: [[::1]:5012 (Loopback)] GET /:/timeline?state=playing\n"
+           b"Dec 24, 2026 02:11:02.000 [1] DEBUG - Request: [10.0.0.2:5013 (WAN)] GET /video/:/transcode/universal/start.mpd\n"
+           b"Dec 24, 2026 02:11:03.000 [1] DEBUG - Request: [127.0.0.1:5014 (Loopback)] GET /status/sessions (2 live)\n")
+    assert ph.count_play_attempts(log) == 3 and ph.count_play_attempts(b"") == 0
 
 
 def test_refresh_pauses_when_quiet_hours_end(sandbox, monkeypatch):
@@ -524,7 +558,7 @@ def test_night_pause_for_playback_holds_30_min_no_flip_flop(sandbox, monkeypatch
     ph.save_refresh_marker({"sections": ["1"], "requested": time.time(), "issued": time.time(),
                             "quiet_since": None, "resumes": 0})
     e, ev, _ = make_engine()
-    e._on_perf(_perf(blocked=1), ST, 1000)                     # 2 am, someone presses play
+    e._on_perf(_perf(blocked=1, plays=1), ST, 1000)            # 2 am, someone presses play
     assert calls == ["cancel"]
     e._on_perf(_perf(acts_xml="<MediaContainer/>"), ST, 1060)  # a minute later: still paused
     assert calls == ["cancel"] and ph.refresh_marker()["paused"]

@@ -71,6 +71,7 @@ EXTRA_KINDS = (("square", "user_square_art_url", (1, 2), (1080, 1080), (720, 720
                ("logo", "user_clear_logo_url", (1, 2), (800, 310), (600, 232), True))   # logos keep PNG alpha
 URL_COLS = ("user_thumb_url", "user_art_url", "user_banner_url", "user_music_url", "user_clear_logo_url",
             "user_square_art_url")
+MIN_GAIN = 0.9                    # rewrite a picture on disk only if it gets at least 10 % smaller
 SHRINK_ABOVE = 250_000            # bytes; smaller files are left exactly as downloaded
 JPEG_QUALITY = 70                 # default; the artwork_quality setting wins (quality())
 POSTER_SIZE: tuple[int, int] | None = None     # e.g. (1000, 1500) to shrink posters (slow, see above)
@@ -279,6 +280,11 @@ def sizes() -> dict:
         return MAX_SIZE
 
 
+def shrink_sig() -> str:
+    """The compression settings; pictures done with the same ones need no second pass."""
+    return f"{'small' if sizes() is MAX_SIZE_SMALL else 'full'}/{quality()}"
+
+
 def shrink_above() -> int:
     """Files bigger than this get compressed: lower when the target is smaller."""
     try:
@@ -358,7 +364,7 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
         except OSError:
             return
         b = shrink(data, box, above, q, keep_png=png)
-        if len(b) < size and write_file(f, b):
+        if len(b) < size * MIN_GAIN and write_file(f, b):
             with lock:
                 tot["shrunk"] += 1
                 tot["saved"] += size - len(b)
@@ -571,6 +577,7 @@ class Filler:
                     if STOP.exists():
                         continue
                     s["shrunk"] = True
+                    s["shrink_sig"] = shrink_sig()
                     s["shrink_tot"] = tot
                     save_state(s)
                     continue
@@ -684,7 +691,11 @@ def start(sections: list[tuple[str, str, str]] | None, reshrink: bool = False) -
     if not s or s.get("done") or "last_id" not in s:
         if sections is None:
             return {"ok": False, "msg": "no saved run to continue"}
-        s = new_state(sections)
+        old, s = s or {}, new_state(sections)
+        # The daily pass compresses only what was added since the last one. Until 2026-12-24 it
+        # re-encoded everything: 33 min at full CPU for 21 MB, a little quality lost each time.
+        if old.get("shrink_at") and old.get("shrink_sig", shrink_sig()) == shrink_sig():
+            s["shrink_at"] = old["shrink_at"]
     if reshrink:
         for k in ("shrunk", "shrink_at", "shrink_tot"):
             s.pop(k, None)

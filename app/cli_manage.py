@@ -286,6 +286,23 @@ def plex(a) -> int:
             out(WARN, "this deletes the library section from Plex (not your files). Add --yes.")
             return 1
         return result(PlexManager.remove_library(a.args[0]))
+    if act == "hidden":                         # films Plex marks as missing, by folder
+        import collections
+
+        from . import restore
+        from .rclone import current_mount
+        mount = str(current_mount()).rstrip("/")
+        con = restore.open_db()
+        n = collections.Counter("/".join(restore._short(f, mount).split("/")[:2])
+                                for _, f in restore.hidden(con, mount))
+        st = restore.load_state()
+        out(WARN if n else OK, f"{sum(n.values()):,} files on the mount are marked missing in Plex"
+            + (f" - bringing them back, now: {st['running']}" if st.get("running") else ""))
+        if n:
+            table([[f"{v:,}", k] for k, v in n.most_common(20)], ["HIDDEN", "FOLDER"])
+            print(c("  the watcher rescans the folders whose files are back on the server (every 30 min; "
+                    "lanflix settings set plex_restore on|off)", "dim"))
+        return 0
     if act == "artwork":                        # plex artwork [--start|--stop]
         from . import artwork as art
         if getattr(a, "run", False):            # the background worker itself

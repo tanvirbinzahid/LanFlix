@@ -185,6 +185,15 @@ def count_write_blocked(data: bytes) -> int:
     return len(_WRITE_BLOCKED.findall(data))
 
 
+# A person starting or watching something: play queue, playback decision, progress report.
+_PLAY_TRY = re.compile(rb"Request: \[[^\n]*?\)\] (?:POST /playQueues|(?:GET|POST) /:/timeline"
+                       rb"|GET /video/:/transcode/universal/(?:decision|start))")
+
+
+def count_play_attempts(data: bytes) -> int:
+    return len(_PLAY_TRY.findall(data))
+
+
 _LOG_TS = re.compile(rb"^(\w{3} \d\d, \d{4} \d\d:\d\d:\d\d)")
 
 
