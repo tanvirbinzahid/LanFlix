@@ -97,6 +97,7 @@ STUCK_EVERY_S = (1800.0) * _S             # at most one such reset per 30 min
 HUNG_READ_S = (600.0) * _S                # one Plex process blocked on the mount, not a byte read
                                           # for this long = hung (a dead source server)
 HUNG_CHECK_S = (60.0) * _S
+UNDEAD_S = (120.0) * _S                   # killed this long ago and still there: the kill can't work
 REDO_AFTER_S = (120.0) * _S               # after a hang fix: restart what it stopped this much later
 REDO_ONCE_S = (86400.0) * _S              # ...but an item at most once a day (a dead file hangs again)
 ART_CHECK_S = (300.0) * _S                # artwork download: is the worker alive?
@@ -345,7 +346,10 @@ class Engine:
         sees mass jams. Background helpers (scanner/matcher) are killed at once,
         even while someone watches: they hold the database and the refresh, and
         Plex retries those items later. Plex itself or a stream hung: reset the
-        mount when nobody watches (same rule as _stuck_reads)."""
+        mount when nobody watches (same rule as _stuck_reads). So does a helper
+        that survived its kill: inside an uninterruptible read not even SIGKILL
+        lands, only the reset ends the read (up to 2026-12-24 six such processes
+        were "stopped" again every 10 min and kept all of Plex's metadata workers)."""
         from . import stuckproc
         from .rclone import RcloneManager, current_mount
         now = time.monotonic() if now is None else now
@@ -367,16 +371,19 @@ class Engine:
             else:
                 alive[key(r)] = (now, r["rchar"], r["file"])
         h["seen"] = alive
-        hung = [r for r in rows if now - alive[key(r)][0] >= HUNG_READ_S]
+        here = {r["pid"] for r in rows}
+        killed = h["killed"] = {p: t for p, t in h.get("killed", {}).items() if p in here}   # the others died
+        hung = [r for r in rows if now - alive[key(r)][0] >= HUNG_READ_S
+                or now - killed.get(r["pid"], 1e18) >= UNDEAD_S]
         if not hung:
             h["noted"] = {k for k in h["noted"] if any(p in {a[0] for a in alive} for p in k)}
             return
         kill = kill or (lambda pid: os.kill(pid, 9))
-        helpers = [r for r in hung if r["comm"] in stuckproc.KILLABLE]
+        helpers = [r for r in hung if r["comm"] in stuckproc.KILLABLE and r["pid"] not in killed]
         from . import plexhealth as ph
         acts = ph.activities() or []
         scanning = {str(a["section"]) for a in acts if a["type"] in ph.SCAN_TYPES and a.get("section")}
-        others = [r for r in hung if r["comm"] not in stuckproc.KILLABLE]
+        others = [r for r in hung if r["comm"] not in stuckproc.KILLABLE or r["pid"] in killed]
         if helpers:
             mins = int(max(now - alive[key(r)][0] for r in helpers) / 60)
             done, gone = [], set()
@@ -389,6 +396,7 @@ class Engine:
                         if item:
                             items.add(item)
                         gone.add(r["pid"])
+                        killed[r["pid"]] = now
                         done.append(r)
                     except OSError:
                         pass
@@ -416,6 +424,8 @@ class Engine:
                 return
             for r in others:
                 alive.pop(key(r), None)
+                if r["pid"] in killed:          # should it survive the reset too: not one every minute
+                    killed[r["pid"]] = now + HUNG_READ_S - UNDEAD_S
             h["noted"].discard(pids)
             self.event(f"Mount: {what} hung for {int(HUNG_READ_S / 60)}+ min. Nobody watching: "
                        "resetting the mount (what it stops is started again after)")

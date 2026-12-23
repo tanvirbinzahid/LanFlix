@@ -270,6 +270,32 @@ def test_hung_matcher_is_killed_after_10_min_even_while_watching(monkeypatch):
     assert "BDFlix4" in e.events[-1] and "stopped them" in e.events[-1]
 
 
+def test_killed_but_frozen_helper_gets_a_mount_reset_not_another_kill(monkeypatch):
+    # 2026-12-24: six matchers with SIGKILL pending for 35 min, "stopped" again every 10 min
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=0)
+    rows = [{"pid": 11952, "comm": "Plex Media Scan", "file": F, "rchar": 5000}]
+    t = 0.0
+    while t <= E.HUNG_READ_S + E.UNDEAD_S + 2 * E.HUNG_CHECK_S:
+        e._hung_readers({}, now=t, scan=lambda m: rows, kill=killed.append)
+        t += E.HUNG_CHECK_S
+    assert killed == [11952] and resets == ["remount_hung"]
+    assert "stopped them" in e.events[0] and "resetting the mount" in e.events[1] and len(e.events) == 2
+    while t <= 3 * E.HUNG_READ_S:                       # it even survived the reset: again, but not every minute
+        e._hung_readers({}, now=t, scan=lambda m: rows, kill=killed.append)
+        t += E.HUNG_CHECK_S
+    assert killed == [11952] and len(resets) == 2
+
+
+def test_frozen_helper_waits_for_viewers_and_a_dead_one_is_forgotten(monkeypatch):
+    E, e, resets, killed = _hung_engine(monkeypatch, viewers=1)
+    rows = [{"pid": 7, "comm": "Plex Media Scan", "file": F, "rchar": 1}]
+    for i in range(16):
+        e._hung_readers({}, now=i * E.HUNG_CHECK_S, scan=lambda m: rows, kill=killed.append)
+    assert killed == [7] and not resets and "waits until they stop" in e.events[-1]
+    e._hung_readers({}, now=16 * E.HUNG_CHECK_S, scan=lambda m: [], kill=killed.append)       # it died after all
+    assert e._hung["killed"] == {}
+
+
 def test_slow_but_moving_read_is_left_alone(monkeypatch):
     E, e, resets, killed = _hung_engine(monkeypatch)
     for i, t in enumerate(range(0, int(E.HUNG_READ_S) * 2, int(E.HUNG_CHECK_S))):
