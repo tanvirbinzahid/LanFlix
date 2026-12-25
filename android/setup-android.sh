@@ -101,7 +101,10 @@ if [ -n "${PLEX_DATA:-}" ]; then
     # move whatever the package created, then bind the big volume in its place
     su -c "mkdir -p '$PLEX_DATA' && cp -a '$V/.' '$PLEX_DATA/' 2>/dev/null; mount --bind '$PLEX_DATA' '$V'"
   fi
-  in_chroot "chown -R plex:plex /var/lib/plexmediaserver"
+  # Not `chown -R`: it walked the artwork on the SD card (400,000 files on exFAT, which has no
+  # owners), failed on every one and ended the update there. Only this disk, only what is wrong;
+  # the card's own mount points still refuse, hence `|| true`.
+  in_chroot "find /var/lib/plexmediaserver -xdev ! -user plex -exec chown -h plex:plex {} + 2>/dev/null || true"
   ok "Plex data folder → $PLEX_DATA ($(su -c "df -h '$PLEX_DATA' | tail -1" | awk '{print $4}') free)"
 else
   for v in /mnt/expand/*; do
