@@ -38,6 +38,12 @@ Headless watcher extras (`lanflix watch`, see plexhealth.py):
                   films in 10 minutes on 2026-12-20.
   restore         files Plex marks missing that are on the mount again: rescan
                   their folders (restore.py, setting plex_restore).
+  overdue scans   Plex counts its scan interval from its own start: with a
+                  restart every morning it scanned once a day, and a library
+                  whose scan was cut off waited for days (TV: 43 h, no new
+                  episodes, 2026-12-25). A library not scanned for the
+                  interval is scanned from here, the most overdue first, one
+                  at a time (setting plex_rescan).
   pressure        memory thrashing / no swap on a small box is reported.
 Events go to <config>/events.log so `lanflix logs events` and the dashboard
 see what a background `lanflix watch` did.
@@ -111,6 +117,11 @@ SHIELD_EVERY_S = (5.0) * _S               # network away: make sure this often t
 RESTORE_FIRST_S = (180.0) * _S            # hidden films: first look after the watcher starts
 RESTORE_AFTER_S = (60.0) * _S             # ...and after an outage: before REDO_AFTER_S scans the whole library
 RESTORE_EVERY_S = (1800.0) * _S           # ...and then this often
+RESCAN_FIRST_S = (600.0) * _S             # overdue library scans: let a fresh start settle first
+RESCAN_CHECK_S = (600.0) * _S
+RESCAN_NEXT_S = (120.0) * _S              # one was started: look for the next library this soon
+RESCAN_RETRY_S = (3600.0) * _S            # the same library again at most this often
+RESCAN_GRACE_S = 1800.0                   # Plex's own scheduled scan goes first (wall clock)
 EVENTS_LOG = DATA_DIR / "events.log"
 
 
@@ -177,6 +188,7 @@ class Engine:
         self._guard_cancel = -1e18            # last time background work was cancelled for playback
         self._shield = {"lost": None, "next": 0.0, "sections": set(), "busy": False}
         self._restore = {"next": time.monotonic() + RESTORE_FIRST_S, "thread": None, "tried": {}}
+        self._rescan = {"next": time.monotonic() + RESCAN_FIRST_S, "started": {}}
 
     def event(self, msg: str) -> None:
         line = log_event(msg)
@@ -237,6 +249,7 @@ class Engine:
             self._hung_readers(st)
             self._artwork_keeper()
             self._restore_hidden(st)
+            self._scan_keeper(st)
 
     # ── scans on a network that comes and goes (2026-12-20) ──
     def _scan_shield(self, now: float | None = None, online=None) -> None:
@@ -292,6 +305,49 @@ class Engine:
             return
         r["thread"] = threading.Thread(target=self._restore_worker, name="restore", daemon=True)
         r["thread"].start()
+
+    def _scan_keeper(self, st: dict, now: float | None = None, wall: float | None = None) -> None:
+        """Scan a library that Plex has not finished scanning for its interval, so new films and
+        episodes arrive even when Plex's own scan was missed or cut off by a restart."""
+        now = time.monotonic() if now is None else now
+        wall = time.time() if wall is None else wall
+        k = self._rescan
+        if now < k["next"] or os.name == "nt":
+            return
+        k["next"] = now + RESCAN_CHECK_S
+        t = self._restore["thread"]
+        if (str(load().get("plex_rescan", "on")) == "off" or self._busy
+                or not st["plex"]["reachable"] or not st["mount"]["healthy"]
+                or self._shield["lost"] is not None or self._hung.get("redo")
+                or (t is not None and t.is_alive())):      # hidden films first; never two on one library
+            return
+        from . import plexhealth as ph
+        from .plexm import PlexManager, _on_media_mount
+        acts = ph.activities()
+        if acts is None or any(a["type"] in ph.SCAN_TYPES for a in acts):
+            return
+        prefs = ph.read_prefs(("ScheduledLibraryUpdatesEnabled", "ScheduledLibraryUpdateInterval"))
+        if (prefs.get("ScheduledLibraryUpdatesEnabled") or {}).get("value") not in ("1", "true"):
+            return                                         # switched off in Plex: the owner's choice
+        try:
+            every = float(prefs["ScheduledLibraryUpdateInterval"]["value"])
+        except (KeyError, TypeError, ValueError):
+            return
+        due = sorted((lb["last_scanned"], str(lb["key"]), lb["title"]) for lb in PlexManager.libraries()
+                     if lb.get("last_scanned") and wall - lb["last_scanned"] > every + RESCAN_GRACE_S
+                     and any(_on_media_mount(p) for p in lb.get("paths", []))
+                     and now - k["started"].get(str(lb["key"]), -1e18) >= RESCAN_RETRY_S)
+        if not due:
+            return
+        last, key, title = due[0]
+        late = wall - last
+        if ph.sessions() != 0 and late < 2 * every:        # someone is watching: it can wait a little
+            return
+        r = PlexManager.scan_library(key)
+        k["started"][key] = now
+        k["next"] = now + RESCAN_NEXT_S
+        self.event(f"{title}: last scan finished {late / 3600:.0f} h ago (missed or cut off) - "
+                   + ("looking for new films and episodes now" if r.get("ok") else f"scan not started: {r.get('msg')}"))
 
     def _restore_worker(self) -> None:
         from . import restore

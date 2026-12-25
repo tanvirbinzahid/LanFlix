@@ -105,6 +105,9 @@ DEFAULTS: dict = {
     # films Plex marked missing although their files are on the mount (a scan ran while the
     # network was away): rescan their folders to bring them back (app/restore.py)
     "plex_restore": "on",
+    # a library whose scan was missed or cut off is scanned by the watcher (Plex counts its
+    # interval from its own start, so a daily restart left one chance a day; engine._scan_keeper)
+    "plex_rescan": "on",
     # missing posters/backgrounds: "daily" = the watcher keeps the download running until
     # done and checks for new gaps once a day (app/artwork.py); "off" = only by hand
     "artwork_auto": "daily",
@@ -169,6 +172,7 @@ _VALUE_ENUMS: dict[str, set[str]] = {
     "refresh_while_watching": {"on", "off"},
     "refresh_parallel": {"1", "2", "3", "4", "all"},
     "plex_restore": {"on", "off"},
+    "plex_rescan": {"on", "off"},
     "artwork_auto": {"daily", "off"},
     "artwork_compress": {"on", "off"},
     "artwork_quality": {"40", "50", "60", "65", "70", "75", "80", "85", "90"},
