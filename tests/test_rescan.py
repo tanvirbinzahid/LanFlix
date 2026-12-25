@@ -6,7 +6,7 @@ import pytest
 
 from app import engine as eng_mod
 from app import plexhealth as ph
-from app import plexm
+from app import plexm, scancut
 
 H = 3600.0
 WALL = 1_798_200_000.0
@@ -62,6 +62,29 @@ def test_a_scan_cut_off_again_is_retried_after_an_hour(world):
     assert world.scans == ["17"]
     world.e._scan_keeper(UP, now=1000.0 + 2 * eng_mod.RESCAN_RETRY_S, wall=WALL)
     assert world.scans == ["17", "17"]
+
+
+def test_scan_cut_by_a_mount_reset_is_not_taken_for_finished(world, monkeypatch):
+    """2026-12-25 18:30: the reset cut the TV scan off, Plex stamped it finished 35 s later."""
+    world.libs = [world.libs[1]]
+    monkeypatch.setattr(scancut.time, "time", lambda: WALL)
+    world.e._plan_redo(0.0, sections={"17"})
+    world.libs[0]["last_scanned"] = WALL + 35
+    e = eng_mod.Engine(on_event=world.events.append)                # the watcher was restarted meanwhile
+    e._rescan["next"] = 0.0
+    e._scan_keeper(UP, now=1000.0, wall=WALL + 900)
+    assert world.scans == ["17"] and "its last scan was cut off" in world.events[-1]
+    e._scan_keeper(UP, now=1000.0 + 2 * eng_mod.RESCAN_RETRY_S, wall=WALL + 2 * H)
+    assert world.scans == ["17", "17"]                              # no real scan since: again
+    world.libs[0]["last_scanned"] = WALL + 3 * H                    # now it finished
+    e._scan_keeper(UP, now=50000.0, wall=WALL + 4 * H)
+    assert world.scans == ["17", "17"] and scancut.load() == {}
+
+
+def test_a_broken_note_is_ignored(world):
+    scancut.STATE.write_text("[1, 2", encoding="utf-8")
+    world.e._scan_keeper(UP, now=1000.0, wall=WALL)
+    assert world.scans == ["17"]
 
 
 def test_waits_for_viewers_but_not_for_ever(world):

@@ -333,8 +333,14 @@ class Engine:
             every = float(prefs["ScheduledLibraryUpdateInterval"]["value"])
         except (KeyError, TypeError, ValueError):
             return
-        due = sorted((lb["last_scanned"], str(lb["key"]), lb["title"]) for lb in PlexManager.libraries()
-                     if lb.get("last_scanned") and wall - lb["last_scanned"] > every + RESCAN_GRACE_S
+        from . import scancut
+        libs = [lb for lb in PlexManager.libraries() if lb.get("last_scanned")]
+        last_scan = {str(lb["key"]): lb["last_scanned"] for lb in libs}
+        cut = scancut.still_open(last_scan, REDO_AFTER_S)
+        for key, t in cut.items():                         # Plex's stamp is wrong there: due now
+            last_scan[key] = t - every - RESCAN_GRACE_S - 1
+        due = sorted((last_scan[str(lb["key"])], str(lb["key"]), lb["title"]) for lb in libs
+                     if wall - last_scan[str(lb["key"])] > every + RESCAN_GRACE_S
                      and any(_on_media_mount(p) for p in lb.get("paths", []))
                      and now - k["started"].get(str(lb["key"]), -1e18) >= RESCAN_RETRY_S)
         if not due:
@@ -346,7 +352,8 @@ class Engine:
         r = PlexManager.scan_library(key)
         k["started"][key] = now
         k["next"] = now + RESCAN_NEXT_S
-        self.event(f"{title}: last scan finished {late / 3600:.0f} h ago (missed or cut off) - "
+        self.event((f"{title}: its last scan was cut off - " if key in cut else
+                    f"{title}: last scan finished {late / 3600:.0f} h ago (missed or cut off) - ")
                    + ("looking for new films and episodes now" if r.get("ok") else f"scan not started: {r.get('msg')}"))
 
     def _restore_worker(self) -> None:
@@ -538,6 +545,8 @@ class Engine:
         r["refresh"] = r["refresh"] or refresh
         r["at"] = now + REDO_AFTER_S
         self._hung["redo"] = r
+        from . import scancut
+        scancut.note(sections)           # on disk: lost neither to a restart nor to Plex's stamp
 
     def _redo_stopped(self, now: float) -> None:
         """Restart what a hang fix stopped (user, 2026-12-16: "the detector should
