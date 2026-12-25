@@ -39,6 +39,12 @@ for the IPv6 attempt to time out (16 pictures: 37 s, 0.26 MB/s; IPv4 first:
 Order: movie, show, season posters; movie and show backgrounds; episode stills.
 Progress (last id per phase) is saved, so a restart continues where it was.
 It pauses while Plex reports a busy database or answers slowly.
+
+Whose folder (2026-12-25): Plex keeps the pictures of seasons and episodes in the
+SHOW's folder. Until then this wrote them to a folder of their own per season and
+episode: "already there" for us, 404 for Plex (86 % of 65,600 pictures; each 404 also
+sends Plex looking on the network mount), and 262,000 needless folders at 128 KB
+each on the exFAT card (34 GB). relocate_children() moves them over at the start of a run.
 """
 from __future__ import annotations
 
@@ -149,8 +155,16 @@ def open_db() -> sqlite3.Connection:
     return sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=30)
 
 
+# The folder a picture lives in: the item's own for movies and shows, the SHOW's for seasons
+# and episodes. Use with OWNER_JOIN; metadata_items is `i`.
+OWNER_JOIN = (" left join metadata_items p on p.id = i.parent_id and i.metadata_type in (3, 4)"
+              " left join metadata_items g on g.id = p.parent_id and i.metadata_type = 4")
+OWNER_HASH = "case i.metadata_type when 3 then p.hash when 4 then g.hash else i.hash end"
+
+
 def image_file(url: str, mtype: int, h: str, pms: str) -> str | None:
-    """Where Plex keeps a 'metadata://posters/<name>' picture of this item."""
+    """Where Plex keeps a 'metadata://posters/<name>' picture of this item.
+    `h` is the hash of the folder's owner: the show's for seasons and episodes (OWNER_HASH)."""
     if not url.startswith("metadata://") or not h:
         return None
     kind_name = url[len("metadata://"):]
@@ -166,7 +180,9 @@ def is_missing(url: str | None, mtype: int, h: str, pms: str, exists=os.path.exi
         f = image_file(url, mtype, h, pms)
         return not (f and exists(f))
     if url.startswith("media://"):            # a frame from the video: the agent's poster is better
-        return mtype in (1, 2, 3)
+        if mtype in (1, 2, 3):
+            return True                       # for an episode it is fine, as long as the file exists
+        return not exists(os.path.join(pms, "Media", "localhost", *url[len("media://"):].split("/")))
     return True                               # no picture at all
 
 
@@ -176,8 +192,9 @@ def candidates(con, phase: int, sections: list[str], after_id: int, limit: int =
     field, mtype, _, _ = PHASES[phase]
     col = "user_thumb_url" if field == "thumb" else "user_art_url"
     pms = pms or pms_dir()
-    q = (f"select id, library_section_id, guid, hash, {col} from metadata_items where metadata_type=? "
-         f"and id>? and library_section_id in ({','.join('?' * len(sections))}) order by id limit ?")
+    q = (f"select i.id, i.library_section_id, i.guid, {OWNER_HASH}, i.{col} from metadata_items i{OWNER_JOIN} "
+         f"where i.metadata_type=? and i.id>? and i.library_section_id in ({','.join('?' * len(sections))}) "
+         "order by i.id limit ?")
     rows = con.execute(q, (mtype, after_id, *[int(s) for s in sections], limit)).fetchall()
     out = [{"id": r[0], "section": str(r[1]), "guid": r[2] or "", "hash": r[3] or "", "url": r[4] or ""}
            for r in rows if is_missing(r[4], mtype, r[3] or "", pms, exists)]
@@ -372,8 +389,9 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
     for key, col, mtype, box, png in kinds:
         last = int(done.get(key, 0))
         while not stop():
-            rows = con.execute(f"select id, hash, {col} from metadata_items where metadata_type=? and id>? "
-                               f"and {col} like 'metadata://%' order by id limit 500", (mtype, last)).fetchall()
+            rows = con.execute(f"select i.id, {OWNER_HASH}, i.{col} from metadata_items i{OWNER_JOIN} where "
+                               f"i.metadata_type=? and i.id>? and i.{col} like 'metadata://%' order by i.id limit 500",
+                               (mtype, last)).fetchall()
             if not rows:
                 break
             files = [f for f in (image_file(r[2], mtype, r[1] or "", pms) for r in rows) if f]
@@ -386,6 +404,80 @@ def shrink_existing(con, pms: str, log=print, stop=lambda: False, workers: int =
                 on_progress(done, tot)
         log(f"artwork: shrink {key} done - {tot['shrunk']:,} files smaller so far, "
             f"{tot['saved'] / 1e9:.1f} GB freed")
+    return tot
+
+
+def relocate_children(con, pms: str, log=print, stop=lambda: False, workers: int = 4) -> dict:
+    """Season and episode pictures saved in a folder of their own -> the show's folder, where
+    Plex looks. A rename on the same disk: nothing is downloaded or rewritten. A picture the show
+    already has is kept there and the extra copy dropped. Then the emptied folders go (rmdir only:
+    a folder with anything else in it, like a poster someone uploaded, stays)."""
+    base = os.path.join(pms, "Metadata", "TV Shows")
+    tot = {"moved": 0, "copies": 0, "folders": 0, "failed": 0}
+    if not os.path.isdir(base):
+        return tot
+    have = {a + b[:-7] for a in os.listdir(base) if os.path.isdir(os.path.join(base, a))
+            for b in os.listdir(os.path.join(base, a)) if b.endswith(".bundle")}
+    rows = con.execute(f"select i.hash, {OWNER_HASH} from metadata_items i{OWNER_JOIN} "
+                       "where i.metadata_type in (3, 4) order by i.metadata_type, i.id desc").fetchall()
+    owners = {h for (h,) in con.execute("select hash from metadata_items where metadata_type = 2")}
+    todo = [(own, show) for own, show in rows if own and show and own in have and own not in owners]
+    if not todo:
+        return tot
+    log(f"artwork: {len(todo):,} seasons/episodes have their pictures in the wrong folder - moving them to the show's")
+    lock = threading.Lock()
+
+    def combined(h: str) -> str:
+        return os.path.join(base, h[0], h[1:] + ".bundle", "Contents", "_combined")
+
+    def count(key: str) -> None:
+        with lock:
+            tot[key] += 1
+
+    def move(pair) -> None:
+        if stop():
+            return
+        src, dst = combined(pair[0]), combined(pair[1])
+        for sub in ("posters", "thumbs", "art"):
+            try:
+                names = os.listdir(os.path.join(src, sub))
+            except OSError:
+                continue
+            for n in names:
+                a, b = os.path.join(src, sub, n), os.path.join(dst, sub, n)
+                try:
+                    if n.endswith(".part"):                    # an interrupted write
+                        os.remove(a)
+                    elif os.path.exists(b) and os.path.getsize(b) > 0:
+                        os.remove(a)
+                        count("copies")
+                    else:
+                        os.makedirs(os.path.dirname(b), exist_ok=True)
+                        os.replace(a, b)
+                        count("moved")
+                except OSError:
+                    count("failed")
+
+    def tidy(pair) -> None:
+        if stop():
+            return
+        top = combined(pair[0])
+        for d in [os.path.join(top, x) for x in ("posters", "thumbs", "art")] + [
+                top, os.path.dirname(top), os.path.dirname(os.path.dirname(top))]:
+            try:
+                os.rmdir(d)                                    # refuses a folder that isn't empty
+                count("folders")
+            except OSError:
+                pass
+
+    for fn, what in ((move, "pictures"), (tidy, "empty folders")):       # first what people see
+        for n in range(0, len(todo), 5000):
+            with ThreadPoolExecutor(workers) as ex:
+                list(ex.map(fn, todo[n:n + 5000]))
+            if stop():
+                return tot
+            log(f"artwork: {what} {min(n + 5000, len(todo)):,} of {len(todo):,} - {tot['moved']:,} moved, "
+                f"{tot['copies']:,} were there already, {tot['folders']:,} folders removed, {tot['failed']} failed")
     return tot
 
 
@@ -481,7 +573,7 @@ class Filler:
     def __init__(self, state: dict, log=print, busy=None, workers: int = WORKERS, sleep=time.sleep,
                  db=None, locate=None, put=None, refresh=None, exists=os.path.exists, token=None,
                  fetch=None, write=None, free=None, pms=None, shrink_fn=None, shrink_all=None,
-                 compress: bool | None = None):
+                 compress: bool | None = None, relocate=None):
         self.s, self.log, self.workers, self.sleep = state, log, workers, sleep
         self.busy = busy or (lambda: False)
         self.db = db
@@ -496,6 +588,7 @@ class Filler:
         self.compress = compress_enabled() if compress is None else compress
         self.shrink = shrink_fn or (shrink if self.compress else (lambda data, box: data))
         self.shrink_all = shrink_all or shrink_existing
+        self.relocate = relocate or relocate_children
         self.free = free or (lambda: _free_bytes(os.path.join(self.pms or pms_dir(), "Metadata")))
         self._puts = threading.Semaphore(PLEX_PUTS)
         self._fb_lock = threading.Lock()
@@ -563,6 +656,21 @@ class Filler:
                     s["busy_pauses"] += 1
                     save_state(s)
                     self.sleep(BUSY_PAUSE_S)
+                    continue
+                if not s.get("relocated"):          # before looking for gaps: these only need moving
+                    try:
+                        t = self.relocate(con, self.pms or pms_dir(), log=self.log, stop=STOP.exists)
+                    except (OSError, sqlite3.Error) as e:
+                        self.log(f"artwork: could not check the picture folders ({e}) - next run")
+                        t = {}
+                    if STOP.exists():
+                        continue
+                    s["relocated"] = True
+                    s["relocate_tot"] = t
+                    if t.get("moved") or t.get("copies"):      # the shows' own copies were never compressed
+                        for k in ("thumb/3", "thumb/4"):
+                            (s.get("shrink_at") or {}).pop(k, None)
+                    save_state(s)
                     continue
                 low = self.free() < MIN_FREE
                 if (low or self.compress) and not s.get("shrunk"):

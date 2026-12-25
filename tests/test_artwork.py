@@ -19,11 +19,14 @@ def sandbox(tmp_path, monkeypatch):
 SECS = [("16", "Dhallywood", "movie"), ("17", "TV SERIES", "show")]
 
 
+PARENTS = {5: 4, 6: 5}            # episode 6 -> season 5 -> show 4
+
+
 def make_db(rows):
     con = sqlite3.connect(":memory:", check_same_thread=False)
     con.execute("create table metadata_items (id integer, library_section_id integer, metadata_type integer, "
-                "guid text, hash text, user_thumb_url text, user_art_url text)")
-    con.executemany("insert into metadata_items values (?,?,?,?,?,?,?)", rows)
+                "guid text, hash text, user_thumb_url text, user_art_url text, parent_id integer)")
+    con.executemany("insert into metadata_items values (?,?,?,?,?,?,?,?)", [(*r, PARENTS.get(r[0])) for r in rows])
     return con
 
 
@@ -48,7 +51,10 @@ def test_image_file_and_missing_rules():
     assert f.replace("\\", "/").endswith("Metadata/Movies/a/bc.bundle/Contents/_combined/posters/p1")
     assert not art.is_missing("https://img/x.jpg", 1, "h", "/pms", exists=lambda p: False)
     assert art.is_missing("", 1, "h", "/pms") and art.is_missing("media://2/x.bundle/t.jpg", 1, "h", "/pms")
-    assert not art.is_missing("media://2/x.bundle/t.jpg", 4, "h", "/pms")      # episode frames: left alone
+    # an episode's own frame is fine - unless its file is gone
+    assert not art.is_missing("media://2/x.bundle/t.jpg", 4, "h", "/pms", exists=lambda p: p.replace("\\", "/")
+                              == "/pms/Media/localhost/2/x.bundle/t.jpg")
+    assert art.is_missing("media://2/x.bundle/t.jpg", 4, "h", "/pms", exists=lambda p: False)
 
 
 def test_runs_every_phase_and_sets_only_what_is_missing(sandbox):
@@ -70,15 +76,15 @@ def test_runs_every_phase_and_sets_only_what_is_missing(sandbox):
     paths = [w[0] for w in writes]
     assert "/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/posters/p2" in paths   # file written
     assert "/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/art/a2" in paths
-    assert "/pms/Metadata/TV Shows/e/fg.bundle/Contents/_combined/posters/p5" in paths
-    assert "/pms/Metadata/TV Shows/f/gh.bundle/Contents/_combined/thumbs/t6" in paths
+    assert "/pms/Metadata/TV Shows/d/ef.bundle/Contents/_combined/posters/p5" in paths      # the SHOW's folder
+    assert "/pms/Metadata/TV Shows/d/ef.bundle/Contents/_combined/thumbs/t6" in paths
     poster = dict(writes)["/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/posters/p2"]
     assert poster.endswith(b"https://t/b.jpg")                                # the original picture
     assert dict(writes)["/pms/Metadata/Movies/b/cd.bundle/Contents/_combined/art/a2"].endswith(b"https://a/b.jpg")
     assert puts == [(8, "thumb", "https://t/c.jpg")]       # only the one without a file name
     assert not any("/a/bc.bundle" in p for p in paths)     # on disk: untouched
     assert refreshes == [3]                                 # no plex:// guid: a normal Plex refresh
-    assert paths.index("/pms/Metadata/TV Shows/f/gh.bundle/Contents/_combined/thumbs/t6") == len(paths) - 1
+    assert paths.index("/pms/Metadata/TV Shows/d/ef.bundle/Contents/_combined/thumbs/t6") == len(paths) - 1
 
 
 def test_continues_after_the_last_id(sandbox):
@@ -366,3 +372,70 @@ def test_compressed_pictures_are_not_re_encoded(tmp_path, monkeypatch):
     monkeypatch.setattr(art, "quality", lambda: 70)
     tot = art.shrink_existing(make_db(ROWS), str(tmp_path), log=lambda m: None, workers=1)
     assert tot["shrunk"] == 0 and open(f, "rb").read() == once
+
+
+def _put(pms, rel, data=b"x" * 100):
+    import os
+    f = os.path.join(pms, "Metadata", "TV Shows", *rel.split("/"))
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    open(f, "wb").write(data)
+    return f
+
+
+def test_season_and_episode_pictures_move_to_the_show(tmp_path, monkeypatch):
+    """2026-12-25: 56,000 pictures were 'already there' for LANflix and 404 for Plex."""
+    import os
+    pms = str(tmp_path)
+    rows = ROWS + [(8, 17, 3, "plex://season/u", "hij", "metadata://posters/p8", ""),
+                   (9, 17, 3, "plex://season/v", "ijk", "metadata://posters/p9", ""),
+                   (10, 17, 3, "plex://season/w", "jkl", "metadata://posters/p10", "")]
+    monkeypatch.setitem(PARENTS, 8, 4)
+    monkeypatch.setitem(PARENTS, 9, 4)
+    monkeypatch.setitem(PARENTS, 10, 999)                                    # its show is unknown
+    con = make_db(rows)
+    season = _put(pms, "e/fg.bundle/Contents/_combined/posters/p5", b"season")
+    episode = _put(pms, "f/gh.bundle/Contents/_combined/thumbs/t6", b"episode")
+    _put(pms, "h/ij.bundle/Contents/_combined/posters/p8", b"ours")
+    theirs = _put(pms, "d/ef.bundle/Contents/_combined/posters/p8", b"plex")  # the show has this one
+    _put(pms, "i/jk.bundle/Contents/_combined/posters/p9.part", b"half")
+    upload = _put(pms, "i/jk.bundle/Uploads/posters/mine", b"mine")
+    orphan = _put(pms, "j/kl.bundle/Contents/_combined/posters/p10", b"?")
+    todo, _, _ = art.candidates(con, 2, ["17"], 0, pms=pms)
+    assert [x["id"] for x in todo] == [5, 9, 10] and todo[0]["hash"] == "def"   # as Plex sees it: missing
+    t = art.relocate_children(con, pms, log=lambda m: None, workers=2)
+    show = os.path.join(pms, "Metadata", "TV Shows", "d", "ef.bundle", "Contents", "_combined")
+    assert open(os.path.join(show, "posters", "p5"), "rb").read() == b"season"
+    assert open(os.path.join(show, "thumbs", "t6"), "rb").read() == b"episode"
+    assert open(theirs, "rb").read() == b"plex"                              # kept as it was
+    assert (t["moved"], t["copies"], t["failed"]) == (2, 1, 0)
+    tv = os.path.join(pms, "Metadata", "TV Shows")
+    for gone in (season, episode):
+        assert not os.path.exists(gone)
+    assert not any(os.path.exists(os.path.join(tv, *x)) for x in (("e", "fg.bundle"), ("f", "gh.bundle"), ("h", "ij.bundle")))
+    assert os.path.exists(upload) and not os.path.exists(os.path.join(tv, "i", "jk.bundle", "Contents"))
+    assert os.path.exists(orphan)                                             # no show known: left alone
+    assert [x["id"] for x in art.candidates(con, 2, ["17"], 0, pms=pms)[0]] == [9, 10]
+    again = art.relocate_children(con, pms, log=lambda m: None)
+    assert again == {"moved": 0, "copies": 0, "folders": 0, "failed": 0}
+
+
+def test_run_moves_pictures_first_and_compresses_the_shows_copies(sandbox):
+    calls = []
+    st = art.new_state(SECS)
+    st["shrink_at"] = {"thumb/1": 7, "thumb/3": 8, "thumb/4": 9}
+    s = art.Filler(st, log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS), compress=True, exists=exists,
+                   token="t", pms="/pms", free=lambda: 1 << 40, refresh=lambda rk: True, put=lambda *a: True,
+                   locate=lambda g, t: calls.append("lookup") or {},
+                   relocate=lambda *a, **k: calls.append("move") or {"moved": 3, "copies": 1},
+                   shrink_all=lambda *a, **k: calls.append(("shrink", dict(k["start"]))) or {}).run()
+    assert s["done"] and s["relocate_tot"]["moved"] == 3
+    assert calls[:2] == ["move", ("shrink", {"thumb/1": 7})] and calls.count("move") == 1
+
+
+def test_a_failed_move_does_not_stop_the_download(sandbox):
+    def broken(*a, **k):
+        raise OSError("card is gone")
+    s = art.Filler(art.new_state(SECS), log=lambda m: None, sleep=lambda t: None, db=make_db(ROWS), exists=exists,
+                   token="t", pms="/pms", free=lambda: 1 << 40, refresh=lambda rk: True, put=lambda *a: True,
+                   locate=lambda g, t: {}, relocate=broken).run()
+    assert s["done"]
